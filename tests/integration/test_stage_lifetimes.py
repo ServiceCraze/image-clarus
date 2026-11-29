@@ -17,14 +17,14 @@ from test_single_image_pipeline import METADATA, png
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Loaded only by the disposable CLI interpreter. Wrap the actual stage driver,
-# including inspection, validation, and publication. A provider await parks
-# the outer call while the same actor may synchronously inspect another image.
+# Loaded only by the disposable CLI interpreter. Instrument the actor's real
+# stage callbacks: the concurrent path drives inspect/start_or_resume directly,
+# not through the legacy _run_stage adapter.
 SITE = """
 import json, os, threading, time
 from pathlib import Path
 import image_clarus.batch_execution as batch
-original = batch._run_stage
+original = batch._stage_functions
 lock = threading.Lock()
 log = Path(os.environ["LIFETIME_LOG"])
 release = Path(os.environ["LIFETIME_RELEASE"])
@@ -32,30 +32,29 @@ def event(kind, stage, image):
     with lock:
         with log.open("a") as f:
             f.write(json.dumps([kind, stage, image, threading.get_ident(), threading.current_thread().name]) + "\\n")
-def wrapped(**kwargs):
-    stage = kwargs["stage"].name
-    image = Path(kwargs["row"][0]).stem
-    event("enter", stage, image)
-    await_provider = kwargs.get("await_provider")
-    if await_provider is not None:
-        def await_wrapped(pending):
-            event("park", stage, image)
-            try:
-                return await_provider(pending)
-            finally:
-                event("resume", stage, image)
-        kwargs["await_provider"] = await_wrapped
-    try:
-        if stage == "desc" and image == "b" and not kwargs.get("defer_transformation"):
-            deadline = time.monotonic() + 15
-            while not release.exists():
-                if time.monotonic() > deadline:
-                    raise RuntimeError("stage barrier timed out")
-                time.sleep(.01)
-        return original(**kwargs)
-    finally:
-        event("exit", stage, image)
-batch._run_stage = wrapped
+def wrap_callback(callback, kind, stage):
+    def wrapped(image_path, *args, **kwargs):
+        candidate = getattr(image_path, "image", image_path)
+        image = Path(candidate).stem
+        event("enter", stage, image)
+        try:
+            if stage == "desc" and image == "b" and kind == "execute":
+                deadline = time.monotonic() + 15
+                while not release.exists():
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("stage barrier timed out")
+                    time.sleep(.01)
+            return callback(image_path, *args, **kwargs)
+        finally:
+            event("exit", stage, image)
+    return wrapped
+def stage_functions(plan):
+    functions = original(plan)
+    return tuple((stage,
+                  wrap_callback(inspect, "inspect", stage.name),
+                  wrap_callback(execute, "execute", stage.name))
+                 for stage, inspect, execute in functions)
+batch._stage_functions = stage_functions
 """
 
 
@@ -171,29 +170,37 @@ def test_cli_full_stage_lifetimes(tmp_path, include_xmp):
         assert process.returncode == 0, (stdout, stderr, events, errors)
         assert not errors, errors
         events = [json.loads(line) for line in log.read_text().splitlines()]
-        active_stage, active_image, peak = Counter(), Counter(), Counter()
+        active_stage, active_image, peak = Counter(), {}, Counter()
         actors = {stage: set() for stage in stages}
         image_order = {image: [] for image in "ab"}
         overlap = False
         for kind, stage, image, ident, name in events:
             actors[stage].add((ident, name))
-            if kind in ("enter", "resume"):
+            if kind == "enter":
                 active_stage[stage] += 1
-                if kind == "enter":
-                    active_image[image] += 1
-                    if stage not in image_order[image]:
-                        image_order[image].append(stage)
+                active_image.setdefault(image, Counter())[ident] += 1
+                if stage not in image_order[image]:
+                    image_order[image].append(stage)
                 peak[stage] = max(peak[stage], active_stage[stage])
-                assert active_stage[stage] == 1, events
-                assert active_image[image] == 1, events
-                overlap |= sum(active_stage.values()) > 1
+                assert (
+                    len(
+                        [owner for owner, depth in active_image[image].items() if depth]
+                    )
+                    == 1
+                ), events
+                overlap |= len(active_stage) > 1
             else:
-                assert active_stage[stage] == active_image[image] == 1, events
+                assert active_stage[stage] > 0 and active_image[image][ident] > 0, (
+                    events
+                )
                 active_stage[stage] -= 1
-                if kind == "exit":
-                    active_image[image] -= 1
-        assert overlap and peak == {stage: 1 for stage in stages}, events
-        assert not any(active_stage.values()) and not any(active_image.values())
+                active_image[image][ident] -= 1
+                if not active_stage[stage]:
+                    del active_stage[stage]
+        assert overlap and all(peak[stage] >= 1 for stage in stages), events
+        assert not active_stage and all(
+            not any(depths.values()) for depths in active_image.values()
+        )
         assert all(len(threads) == 1 for threads in actors.values()), actors
         assert len({next(iter(threads))[0] for threads in actors.values()}) == len(
             stages

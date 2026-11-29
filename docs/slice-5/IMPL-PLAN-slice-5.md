@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-27
 
-**Status:** Phase A complete and ready for review. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`; B3 implemented request ownership at `0.4.9` and corrected helper ownership at `0.4.10`. See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), [B2 evidence](IMPL-B2-COMPLETED.md), and [B3 evidence](IMPL-B3-COMPLETED.md). B4–B5 and Phase C remain unstarted; configured request overlap is not yet implemented. Completion does not imply separate review acceptance.
+**Status:** Phase A complete; B1–B4 implementation steps complete and ready for review. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`; B3 implemented request ownership at `0.4.9` and corrected helper ownership at `0.4.10`; B4 integrated multi-request stage actors at `0.4.10` (closeout version `0.4.11`). See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), [B2 evidence](IMPL-B2-COMPLETED.md), [B3 evidence](IMPL-B3-COMPLETED.md), and [B4 evidence](IMPL-B4-COMPLETED.md). B5 and Phase C remain unstarted; CLI-boundary concurrency, broader OS-signal/process verification, and final delivery acceptance remain open. Completion does not imply separate review acceptance.
 
 **Goal:** Add configurable concurrent LLM requests per stage while retaining one stage actor, serial stage decisions/publication, and existing batch, artifact, state and CLI behavior.
 
@@ -69,7 +69,7 @@ A1/A2 compare viable local refactoring choices against the existing seams and se
 - [x] Step B1 — Add generic per-stage request configuration [CODE]
 - [x] Step B2 — Add suspendable stage driving with synchronous compatibility [CODE]
 - [x] Step B3 — Implement bounded request ownership and transport lifecycle [CODE]
-- [ ] Step B4 — Integrate multi-request stage actors and shutdown [CODE]
+- [x] Step B4 — Integrate multi-request stage actors and shutdown [CODE]
 - [ ] Step B5 — Reconcile concurrent accounting and compatibility [CODE]
 - [ ] Phase B complete — configured same-stage concurrency and inherited behavior have focused evidence.
 
@@ -237,11 +237,11 @@ All steps execute in the order shown, including across phases. Each is estimated
 
 **Acceptance:**
 
-- [ ] Focused tests demonstrate configurable same-stage overlap/ceilings, independent stages and serial stage logic with matching out-of-order results and no duplicate request/publication/terminal outcome.
-- [ ] Multiple pending requests survive retry, request-local failure, configured abort, handled stop and fatal actor/coordinator failure without stranded tokens, unsafe new writes or unowned resources.
-- [ ] Early forwarding, admission/correction/exclusion, state lifetime, non-LLM ignore, default-one and sequential/single-image paths have focused compatibility evidence.
-- [ ] Superseded production coordination is removed after supported-consumer checks; dependency direction and reference/orphan audit are recorded.
-- [ ] `IMPL-B4-COMPLETED.md` is created and linked in Outputs with exact test/version results, file inventory, limitations and scope disposition.
+- [x] Focused tests demonstrate configurable same-stage overlap/ceilings, independent stages and serial stage logic with matching out-of-order results and no duplicate request/publication/terminal outcome.
+- [x] Multiple pending requests survive retry, request-local failure, configured abort, handled stop and fatal actor/coordinator failure without stranded tokens, unsafe new writes or unowned resources.
+- [x] Early forwarding, admission/correction/exclusion, state lifetime, non-LLM ignore, default-one and sequential/single-image paths have focused compatibility evidence.
+- [x] Superseded production coordination is removed after supported-consumer checks; dependency direction and reference/orphan audit are recorded.
+- [x] `IMPL-B4-COMPLETED.md` is created and linked in Outputs with exact test/version results, file inventory, limitations and scope disposition.
 
 #### Step B5 — Reconcile concurrent accounting and compatibility [CODE]
 
@@ -516,7 +516,7 @@ This carries forward the parent's remaining capabilities without assigning new s
 
 **Open design items:** None at Phase A exit. A1's configuration/driver decisions are complete in its [record](IMPL-A1-COMPLETED.md); A2's bounded capacity, cleanup, arbitration, failure, accounting and implementation-readiness decisions are complete in the [A2 record](IMPL-A2-COMPLETED.md). No unresolved product choice is invented, and completed Slice 4 choices are not reopened.
 
-**Remaining execution:** Phase A design is complete: A1 at `0.4.5`, A2 at `0.4.6`. Their records distinguish disposable contract-model and inherited regression evidence from feature acceptance. All B/C steps remain unstarted; selected APIs and future repository tests are not implemented. Remaining completion records must not be pre-created. Original plan authoring did not change the application version or run feature tests; A1/A2 have their own version-attributed verification. The next implementation step is B1, not part of this A2 delivery.
+**Remaining execution:** Phase A and B1–B4 are complete and ready for review; B1–B3 and B4 retain their implementation-version evidence in linked records. B5 remains unstarted, so Phase B is not complete. Phase C (C1–C5) remains unstarted: CLI/process-boundary concurrency, broader interruption/resume evidence, documentation alignment, full packaging checks, and final reconciliation remain open. The closeout version `0.4.11` does not relabel B4's implementation/full-suite evidence at `0.4.10`; the closeout's scoped tests, lock, lint/format and CLI/version checks are reported separately. Review acceptance is pending.
 
 Any approved exception must name the requirement, exact change, reason, approval reference, owner and carry-forward milestone in this ledger and the relevant completion record. A failed or unavailable mandatory test stays unsatisfied unless explicitly dispositioned; a new issue outside a step's authority is reported, not silently repaired or deferred.
 

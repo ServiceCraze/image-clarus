@@ -893,22 +893,39 @@ def test_coordinator_shutdown_cleanup_does_not_hold_its_condition(
     from image_clarus.artifacts import ArtifactService
     from image_clarus.batch_plan import PlanningInput, build_plan
     from image_clarus.results import StageResult
-    from image_clarus.stage_protocol import Terminal
+    from image_clarus.stage_protocol import Terminal, WorkRequired
 
     image = tmp_path / "shutdown.jpg"
     image.write_bytes(b"synthetic-image")
     stage_entered = threading.Event()
+    provider_entered = threading.Event()
     cleanup_entered = threading.Event()
     release_cleanup = threading.Event()
+    release_provider = threading.Event()
     captured = {}
 
+    request_id = (str(image), "desc", 0, "shutdown-pending")
+    request = Request(
+        request_id,
+        "synthetic",
+        {"provider": {}, "model": {}, "arguments": {}},
+        "continuation",
+    )
+
     class BlockingCleanupProvider(ChildProvider):
+        def call(self, request):
+            assert request.request_id == request_id
+            provider_entered.set()
+            assert release_provider.wait(3), "test did not release pending provider"
+            return ProviderResult(request_id, content="synthetic response")
+
         def terminate(self):
             coordinator = getattr(self._cancelled, "__self__", None)
             assert coordinator is not None
             captured["coordinator"] = coordinator
             cleanup_entered.set()
             assert release_cleanup.wait(3), "test did not release shutdown cleanup"
+            release_provider.set()
             super().terminate()
 
     monkeypatch.setattr(batch_execution, "ChildProvider", BlockingCleanupProvider)
@@ -920,11 +937,15 @@ def test_coordinator_shutdown_cleanup_does_not_hold_its_condition(
 
     def inspect(_image, *_args, **_kwargs):
         stage_entered.set()
-        assert cleanup_entered.wait(3), "shutdown did not start child cleanup"
-        return Terminal(StageResult("desc", "completed"))
+        return WorkRequired("desc", _image, object())
 
-    def advance(*_args, **_kwargs):  # pragma: no cover - terminal inspection
-        raise AssertionError("terminal inspection must not advance")
+    def advance(_context, provider_result):
+        if provider_result is None:
+            return request
+        assert provider_result == ProviderResult(
+            request_id, content="synthetic response"
+        )
+        return Terminal(StageResult("desc", "completed"))
 
     stage = SimpleNamespace(
         name="desc",
@@ -961,21 +982,21 @@ def test_coordinator_shutdown_cleanup_does_not_hold_its_condition(
     worker.start()
     try:
         assert stage_entered.wait(2)
+        assert provider_entered.wait(2), "provider request never became pending"
         coordinator_ready = threading.Event()
 
         def request_shutdown():
-            # This is the same stop observation used by the run loop.
+            # Stop only after the real actor has submitted a live request.
             stop.signum = 15
-            coordinator = captured.get("coordinator")
-            if coordinator is not None:
-                with coordinator._condition:
-                    coordinator._condition.notify_all()
             coordinator_ready.set()
 
         request_shutdown()
         assert coordinator_ready.wait(1)
         assert cleanup_entered.wait(2)
         coordinator = captured["coordinator"]
+        pending = tuple(coordinator._request_ledger.pending.values())
+        assert len(pending) == 1 and not pending[0].done.is_set(), pending
+        assert pending[0].thread is not None and pending[0].thread.is_alive()
         acquired = coordinator._condition.acquire(timeout=0.5)
         assert acquired, (
             "shutdown cleanup is blocking while holding coordinator condition"

@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic, monotonic_ns
 from types import SimpleNamespace
@@ -26,10 +26,13 @@ from image_clarus.provider_frame import (
 from image_clarus.results import PipelineResult, StageResult
 from image_clarus.stage_protocol import (
     ProviderResult,
+    Publish,
     Request,
+    StageDriver,
     Terminal,
     WorkRequired,
     drive,
+    perform_publication,
 )
 from image_clarus.state.accumulation import accumulate_categories
 from image_clarus.state.service import StateService
@@ -38,8 +41,6 @@ from image_clarus.state.storage import MemoryStoragePool, StateStopped
 # A provider call is bounded by the configured request timeout plus child
 # startup and teardown; the stage actor owns the child for its one request.
 CHILD_STARTUP_ALLOWANCE_SECONDS = 30.0
-# A2 §4: at most this many confirmations before returning to queued work.
-CONFIRMATION_RUN_LIMIT = 8
 # Bounded reap: a child whose pipe is held by a helper thread may not be
 # reapable at once, and the actor must never block on it.
 CHILD_REAP_ALLOWANCE_SECONDS = 5.0
@@ -382,9 +383,6 @@ def _run_stage(
     config: Mapping[str, Any],
     emitter: _Emitter,
     stop: Any,
-    call_provider: Callable[[Request], ProviderResult] | None = None,
-    submit_provider: Callable[[Request], Any] | None = None,
-    await_provider: Callable[[Any], ProviderResult] | None = None,
     defer_transformation: bool = False,
     resume: Any = None,
 ) -> tuple[StageResult, bool] | WorkRequired:
@@ -392,18 +390,12 @@ def _run_stage(
     generation = row[5]
     admission = row[4]
     bit = 1 << stage_index
+    _, _, work, bypass, _, _ = row
     known_excluded_llm = stage.uses_llm and admission is Admission.KNOWN_EXCLUDED
-    if known_excluded_llm and row[2] & bit:
-        return StageResult(stage.name, "skipped", reason_code="budget_excluded"), False
     inference_allowed = not known_excluded_llm
+    if known_excluded_llm and work & bit and not bypass & bit:
+        return StageResult(stage.name, "skipped", reason_code="budget_excluded"), False
 
-    emitter.emit(
-        "stage_evaluated",
-        image_id=image_id,
-        stage=stage.name,
-        generation=generation,
-        admission=admission,
-    )
     previous_transform_callback = getattr(services, "on_transform_started", None)
     transform_started = False
 
@@ -431,6 +423,23 @@ def _run_stage(
                 image_path, config, services, inference_allowed=inference_allowed
             )
         )
+        if known_excluded_llm and isinstance(step, WorkRequired):
+            step = Terminal(
+                StageResult(stage.name, "skipped", reason_code="budget_excluded")
+            )
+        if not (
+            known_excluded_llm
+            and isinstance(step, Terminal)
+            and step.result.status == "skipped"
+            and step.result.reason_code == "budget_excluded"
+        ):
+            emitter.emit(
+                "stage_evaluated",
+                image_id=image_id,
+                stage=stage.name,
+                generation=generation,
+                admission=admission,
+            )
         if isinstance(step, Terminal):
             result = step.result
         elif isinstance(step, WorkRequired):
@@ -479,11 +488,8 @@ def _run_stage(
                 step,
                 services,
                 start_or_resume=execute_stage,
-                call_provider=call_provider,
                 on_provider_request=request_started,
                 on_provider_result=request_result,
-                submit_provider=submit_provider,
-                await_provider=await_provider,
                 defer_transformation=defer_transformation,
             )
         else:
@@ -491,8 +497,6 @@ def _run_stage(
         if not isinstance(result, StageResult) or result.stage != stage.name:
             raise TypeError("invalid stage terminal result")
         return result, False
-    except _RequestReservationClosed:
-        return StageResult(stage.name, "skipped", reason_code="interrupted"), False
     except PublicationRefused:
         # No file was replaced: the stage is interrupted, not failed.
         return StageResult(stage.name, "skipped", reason_code="interrupted"), False
@@ -1123,10 +1127,6 @@ class _PendingRequest:
         self.fatal_error: str | None = None
 
 
-class _RequestReservationClosed(RuntimeError):
-    """The request lost the stop/dispatch race before admission."""
-
-
 class _RequestLedger:
     """Request-keyed per-stage capacity and transport ownership registry."""
 
@@ -1446,15 +1446,21 @@ class _ImageJob:
         self.aborted = False
 
 
-class _ConcurrentCoordinator:
-    """A2 concurrent coordination: one long-lived actor per selected stage.
+@dataclass
+class _ActorLane:
+    drivers: dict[tuple[int, str, int], StageDriver]
+    response_ready: deque[tuple]
+    request_ready: deque[tuple[int, str, int]]
+    deferred_work: deque[tuple[int, str, int]]
+    lane_cursor: int = 0
+    ingress_turn: int = 0
+    queued_responses: set[tuple] = field(default_factory=set)
+    queued_requests: set[tuple[int, str, int]] = field(default_factory=set)
+    queued_deferred: set[tuple[int, str, int]] = field(default_factory=set)
 
-    Each actor owns its queue and runs its stage's inspection, transformation
-    coordination and publication serially; at most one job per stage is active
-    because there is exactly one actor. An image moves between queues only when
-    its owning actor forwards it, so same-image work is strictly ordered while
-    unrelated images overlap across stages.
-    """
+
+class _ConcurrentCoordinator:
+    """One serial stage actor with independently pending provider requests."""
 
     def __init__(
         self,
@@ -1498,15 +1504,19 @@ class _ConcurrentCoordinator:
         self._queues: dict[str, deque[int]] = {
             name: deque() for name in self.stage_names
         }
+        self._lanes = {
+            index: _ActorLane({}, deque(), deque(), deque())
+            for index in range(len(self.stage_names))
+        }
         self._queued: set[int] = set()
         self._active: set[int] = set()
         self._owners: dict[int, int] = {}
         self._finalized: dict[int, ImageExecutionResult] = {}
+        self._finalizing: set[int] = set()
+        self._finalizer_threads: set[threading.Thread] = set()
         self._jobs: dict[int, _ImageJob] = {}
         self._children: dict[int, ChildProvider] = {}
 
-        self._deferred: dict[int, Any] = {}
-        self._pending: dict[int, _PendingRequest] = {}
         self._services: dict[int, Any] = {}
         self._abort_cause: str | None = None
         self._stopping_cause: str | None = None
@@ -1669,45 +1679,375 @@ class _ConcurrentCoordinator:
 
     # -- actors -----------------------------------------------------------
 
-    def _run_thread(self, stage_index: int) -> None:
+    def _request_event(self, kind: str, pending: _PendingRequest, result=None) -> None:
+        request = pending.request
+        nonce, attempt = _request_metadata(request)
+        values = {
+            "image_id": pending.image_id,
+            "stage": pending.key[0][1],
+            "generation": pending.key[0][2],
+            "admission": self.plan.rows[pending.image_id][4],
+            "request_id": nonce,
+            "attempt_number": attempt,
+            "is_validation_retry": attempt > 0,
+        }
+        if result is not None:
+            values.update(
+                disposition="failed" if result.error_category else "completed",
+                error_category=result.error_category,
+            )
+        self.emitter.emit(kind, **values)
+
+    def _record_request_result(
+        self, pending: _PendingRequest, result: ProviderResult
+    ) -> None:
+        with self._condition:
+            if pending.result_reported:
+                return
+            pending.result_reported = True
+        self._request_event("provider_request_result", pending, result)
+
+    def _actor_step(
+        self, stage_index: int, key: tuple[int, str, int], step: Any
+    ) -> None:
+        lane = self._lanes[stage_index]
+        driver = lane.drivers[key]
+        image_id = key[0]
+        job = self._jobs[image_id]
+        if isinstance(step, WorkRequired):
+            if step.stage != self.stage_names[stage_index]:
+                raise RuntimeError("stage continuation identity mismatch")
+            if key not in lane.queued_deferred:
+                lane.queued_deferred.add(key)
+                lane.deferred_work.append(key)
+        elif isinstance(step, Request):
+            if key not in lane.queued_requests:
+                lane.queued_requests.add(key)
+                lane.request_ready.append(key)
+        elif isinstance(step, Publish):
+            try:
+                acknowledgement = perform_publication(step, self._services[image_id])
+            except PublicationRefused:
+                del lane.drivers[key]
+                self._not_attempted_image(job, "interrupted")
+                return
+            self._actor_step(stage_index, key, driver.advance(acknowledgement))
+        elif isinstance(step, Terminal):
+            name = self.stage_names[stage_index]
+            result = step.result
+            disposition = _disposition(result)
+            job.outcomes.append(
+                StageOutcome(name, disposition, result, result.reason_code)
+            )
+            self._emit_stage_terminal(
+                image_id,
+                name,
+                key[2],
+                self.plan.rows[image_id][4],
+                disposition,
+                reason=result.reason_code,
+                error_category=result.error_category,
+            )
+            del lane.drivers[key]
+            self._active.discard(image_id)
+            if result.status == "failed":
+                self._failed(job, result)
+            else:
+                self.forward(job)
+        else:
+            raise TypeError("invalid stage driver boundary")
+
+    def _actor_ingress(self, stage_index: int, image_id: int) -> None:
         name = self.stage_names[stage_index]
+        job = self._jobs[image_id]
+        row = self.plan.rows[image_id]
+        services = self._services.get(image_id) or self._open_services(job)
+        if services is None:
+            return
+        stage, inspect_stage, execute_stage = self._resolved()[stage_index]
+        known_excluded_llm = stage.uses_llm and row[4] is Admission.KNOWN_EXCLUDED
+        allowed = not known_excluded_llm
+        _, _, work, bypass, _, _ = row
+        bit = 1 << stage_index
+        inspection_fault = False
+        if known_excluded_llm and work & bit and not bypass & bit:
+            initial = Terminal(
+                StageResult(name, "skipped", reason_code="budget_excluded")
+            )
+        else:
+            try:
+                initial = inspect_stage(
+                    Path(row[0]), self.config, services, inference_allowed=allowed
+                )
+            except PublicationRefused:
+                self._not_attempted_image(job, "interrupted")
+                return
+            except Exception:  # noqa: BLE001 - worker inspection faults abort dispatch
+                inspection_fault = True
+                initial = Terminal(
+                    StageResult(
+                        name,
+                        "failed",
+                        error_category="internal",
+                        message="Stage execution failed",
+                    )
+                )
+        if known_excluded_llm and isinstance(initial, WorkRequired):
+            initial = Terminal(
+                StageResult(name, "skipped", reason_code="budget_excluded")
+            )
+        if not (
+            known_excluded_llm
+            and isinstance(initial, Terminal)
+            and initial.result.status == "skipped"
+            and initial.result.reason_code == "budget_excluded"
+        ):
+            self.emitter.emit(
+                "stage_evaluated",
+                image_id=image_id,
+                stage=name,
+                generation=row[5],
+                admission=row[4],
+            )
+        if isinstance(initial, Terminal):
+            result = initial.result
+            disposition = _disposition(result)
+            job.outcomes.append(
+                StageOutcome(name, disposition, result, result.reason_code)
+            )
+            self._emit_stage_terminal(
+                image_id,
+                name,
+                row[5],
+                row[4],
+                disposition,
+                reason=result.reason_code,
+                error_category=result.error_category,
+            )
+            self._active.discard(image_id)
+            if result.status == "failed":
+                self._failed(
+                    job,
+                    result,
+                    cause="internal_error" if inspection_fault else None,
+                )
+            else:
+                self.forward(job)
+            return
+        if not isinstance(initial, WorkRequired) or initial.stage != name:
+            raise RuntimeError("invalid stage inspection result")
+        key = (image_id, name, row[5])
+        lane = self._lanes[stage_index]
+        if key in lane.drivers:
+            raise RuntimeError("duplicate live stage continuation")
+        driver = StageDriver(
+            stage,
+            initial,
+            services,
+            start_or_resume=execute_stage,
+            on_transform_started=lambda: self._emit_transform(job, name),
+            on_provider_request=lambda request: None,
+        )
+        lane.drivers[key] = driver
+        if stage.uses_llm and not self._request_ledger.has_capacity(name):
+            lane.deferred_work.append(key)
+            lane.queued_deferred.add(key)
+            return
+        self._actor_step(stage_index, key, driver.advance())
+
+    def _emit_transform(self, job: _ImageJob, name: str) -> None:
+        row = self.plan.rows[job.image_id]
+        self.emitter.emit(
+            "transform_started",
+            image_id=job.image_id,
+            stage=name,
+            generation=row[5],
+            admission=row[4],
+        )
+
+    def _actor_turn(self, stage_index: int) -> bool:
+        """Perform at most one lane turn; all stage decisions stay actor-owned."""
+        lane = self._lanes[stage_index]
+        name = self.stage_names[stage_index]
+        ready = (
+            self._request_ledger.poll_ready(name)
+            if self.stages[stage_index].uses_llm
+            else ()
+        )
+        for pending in ready:
+            if pending.key not in lane.queued_responses:
+                lane.queued_responses.add(pending.key)
+                lane.response_ready.append(pending.key)
+        for offset in range(3):
+            which = (lane.lane_cursor + offset) % 3
+            if which == 0 and lane.response_ready:
+                request_key = lane.response_ready.popleft()
+                lane.queued_responses.discard(request_key)
+                pending = self._request_ledger.pending.get(request_key)
+                if pending is None:
+                    continue
+                result = self._request_ledger.accept(pending)
+                if result is None:
+                    continue
+                self._record_request_result(pending, result)
+                key = pending.key[0]
+                driver = lane.drivers.get(key)
+                if driver is None:
+                    raise RuntimeError("response has no owning continuation")
+                following = driver.advance(result)
+                self._request_ledger.retire(pending)
+                if pending.thread is not None:
+                    self._transport_threads.discard(pending.thread)
+                self._children.pop(pending.image_id, None)
+                self._actor_step(stage_index, key, following)
+                lane.lane_cursor = (which + 1) % 3
+                return True
+            if which == 1 and lane.request_ready:
+                key = lane.request_ready[0]
+                driver = lane.drivers.get(key)
+                if driver is None:
+                    lane.request_ready.popleft()
+                    lane.queued_requests.discard(key)
+                    continue
+                request = driver.current
+                if not isinstance(request, Request):
+                    raise RuntimeError("prepared request boundary changed")
+                pending_key = (key, request.request_id)
+                pending = self._request_ledger.reserve(pending_key, request)
+                if pending is None:
+                    continue
+                lane.request_ready.popleft()
+                lane.queued_requests.discard(key)
+                transport = ChildProvider(self.stop, cancelled=self._dispatch_closed)
+                pending.provider = transport
+                self._children[pending.image_id] = transport
+                driver.request_started(request)
+                self._request_event("provider_request_started", pending)
+                self._request_ledger.launch(pending)
+                if pending.thread is not None:
+                    self._transport_threads.add(pending.thread)
+                lane.lane_cursor = (which + 1) % 3
+                return True
+            if which == 2:
+                has_fresh = bool(self._queues[name]) and not self._closed
+                has_deferred = bool(lane.deferred_work)
+                take_deferred = has_deferred and (
+                    not has_fresh or lane.ingress_turn % 2 == 1
+                )
+                if take_deferred:
+                    lane.ingress_turn += 1
+                    key = lane.deferred_work[0]
+                    driver = lane.drivers.get(key)
+                    stage = self.stages[stage_index]
+                    if driver is None:
+                        lane.deferred_work.popleft()
+                        lane.queued_deferred.discard(key)
+                        continue
+                    if stage.uses_llm and not self._request_ledger.has_capacity(name):
+                        continue
+                    lane.deferred_work.popleft()
+                    lane.queued_deferred.discard(key)
+                    self._actor_step(stage_index, key, driver.advance())
+                    lane.lane_cursor = (which + 1) % 3
+                    return True
+                if has_fresh:
+                    lane.ingress_turn += 1
+                    with self._condition:
+                        image_id = self._queues[name].popleft()
+                        self._queued.discard(image_id)
+                        if image_id not in self._finalized:
+                            self._owners[image_id] = stage_index
+                            self._active.add(image_id)
+                        else:
+                            image_id = None
+                    if image_id is not None:
+                        if self._interrupting():
+                            self._finish_if_interrupted(
+                                self._jobs[image_id], stage_index
+                            )
+                        else:
+                            self._actor_ingress(stage_index, image_id)
+                        lane.lane_cursor = (which + 1) % 3
+                        return True
+                if has_deferred:
+                    key = lane.deferred_work[0]
+                    driver = lane.drivers.get(key)
+                    stage = self.stages[stage_index]
+                    if driver is None:
+                        lane.deferred_work.popleft()
+                        lane.queued_deferred.discard(key)
+                        continue
+                    if stage.uses_llm and not self._request_ledger.has_capacity(name):
+                        continue
+                    lane.deferred_work.popleft()
+                    lane.queued_deferred.discard(key)
+                    self._actor_step(stage_index, key, driver.advance())
+                    lane.lane_cursor = (which + 1) % 3
+                    return True
+        return False
+
+    def _run_thread(self, stage_index: int) -> None:
         try:
             while True:
+                self._observe_stop()
+                if self._stopping():
+                    self._close_dispatch("signal")
+                if self._dispatch_closed():
+                    self._settle_owned(stage_index)
+                    return
+                if self._actor_turn(stage_index):
+                    continue
                 with self._condition:
-                    while not self._queues[name] and not self._closed:
-                        self._condition.wait()
-                    if not self._queues[name]:
+                    if self._closed and not self._lanes[stage_index].drivers:
                         return
-                    image_id = self._queues[name].popleft()
-                    self._queued.discard(image_id)
-                    # A stopped or aborted actor services only the image it is
-                    # already running: nothing new starts here, and queued work
-                    # is settled as not attempted by the coordinator.
-                    if self._closed or self._interrupting():
-                        # This image was dequeued but never started, so it is no
-                        # longer visible to the coordinator's queued settlement.
-                        self._condition.notify_all()
-                        self._finish_if_interrupted(self._jobs[image_id], stage_index)
-                        return
-                    if image_id in self._finalized:
-                        continue
-                    job = self._jobs[image_id]
-                    self._active.add(image_id)
-                try:
-                    self._process(job, stage_index)
-                except Exception:
-                    with self._condition:
-                        self._actor_error = True
-                    self._close_dispatch("internal_error")
-                    raise
-                finally:
-                    # An interrupted actor abandons the image it was running;
-                    # nothing else will ever mark it, so mark it here.
-                    self._finish_if_interrupted(job, stage_index)
-        except BaseException:  # noqa: BLE001 - a dead actor is fatal infrastructure
+                    self._condition.wait(timeout=0.01)
+        except BaseException:  # noqa: BLE001 - stage actor failure is fatal
             with self._condition:
                 self._actor_error = True
             self._close_dispatch("internal_error")
+            self._settle_owned(stage_index)
+
+    def _settle_owned(self, stage_index: int) -> None:
+        lane = self._lanes[stage_index]
+        for key in tuple(lane.drivers):
+            job = self._jobs.get(key[0])
+            if job is None:
+                continue
+            pending = next(
+                (p for p in self._request_ledger.pending.values() if p.key[0] == key),
+                None,
+            )
+            if pending is not None:
+                try:
+                    self._request_ledger.cancel_and_join(pending)
+                    self._request_ledger.poll_ready(self.stage_names[stage_index])
+                    pending.cancelled = True
+                    pending.consumed = False
+                    self._record_request_result(
+                        pending,
+                        ProviderResult(
+                            pending.request.request_id, error_category="interrupted"
+                        ),
+                    )
+                    self._request_ledger.retire(pending)
+                    if pending.thread is not None:
+                        self._transport_threads.discard(pending.thread)
+                    self._children.pop(pending.image_id, None)
+                except BaseException:  # noqa: BLE001 - retain fatal cleanup ownership
+                    self._actor_error = True
+            with self._condition:
+                self._stop_unstarted_locked(job, reason=self._settle_reason())
+            lane.drivers.pop(key, None)
+        with self._condition:
+            active = tuple(self._active)
+        for image_id in active:
+            if self._owners.get(image_id) != stage_index or image_id in self._finalized:
+                continue
+            if any(key[0] == image_id for key in lane.drivers):
+                continue
+            job = self._jobs.get(image_id)
+            if job is not None:
+                self._stop_unstarted_locked(job, reason=self._settle_reason())
 
     def _finish_if_interrupted(self, job: _ImageJob, stage_index: int) -> None:
         """Settle an image this actor took but could not keep running.
@@ -1727,306 +2067,23 @@ class _ConcurrentCoordinator:
             if self._owners.get(job.image_id) != stage_index:
                 return
             self._stop_unstarted_locked(job, reason=self._settle_reason())
-
-    def _process(
-        self, job: _ImageJob, stage_index: int, *, confirmation: bool = False
-    ) -> None:
-        name = self.stage_names[stage_index]
-        try:
-            self._observe_stop()
-            # Nothing new starts once interruption has begun; the coordinator
-            # settles queued work. An image that is already running keeps its
-            # token and reports its own real result.
-            with self._condition:
-                if self._closed or self._interrupting():
-                    return
-            result = self._run_stage(job, stage_index, confirmation=confirmation)
-            if result is None:
-                return
-            if self._abort_resolved(job):
-                return
-            self.forward(job)
-        except PublicationRefused:
-            # Admission was refused, so this stage published nothing.
-            self._not_attempted_image(job, "interrupted")
-        except StateStopped:
-            if self.stop is not None and self.stop.signum is not None:
-                self._observe_stop()
-                self._not_attempted_image(job, "interrupted")
-            else:
-                self._internal_error(job, name)
-        except Exception:  # noqa: BLE001 - unexpected stage faults abort the batch
-            self._internal_error(job, name)
-
-    def _run_stage(
-        self, job: _ImageJob, stage_index: int, *, confirmation: bool = False
-    ) -> StageResult | WorkRequired | None:
-        """Run one stage on its own actor and publish the terminal fact.
-
-        A confirmation is inspection (and, if the stage decides it must do real
-        work, forwarding) only: it must never start a live request for a stage
-        that already has one outstanding.
-        """
-        name = self.stage_names[stage_index]
-        resolved = self._resolved()
-        services = self._services.get(job.image_id)
-        if services is None:
-            services = self._open_services(job)
-            if services is None:
-                return None
-        deferred = None if confirmation else self._deferred.pop(job.image_id, None)
-        step = self._run(
-            job,
-            resolved[stage_index],
-            stage_index,
-            services,
-            confirmation=confirmation,
-            resume=deferred,
-        )
-        if isinstance(step, WorkRequired):
-            # Deferred transformation: the image keeps its continuation and goes
-            # back to this stage's queue for when inference capacity is free.
-            with self._condition:
-                self._deferred[job.image_id] = step
-            return None
-        if step is None:
-            return None
-        result, fatal = step
-        disposition = _disposition(result)
-        job.outcomes.append(StageOutcome(name, disposition, result, result.reason_code))
-        self._emit_stage_terminal(
-            job.image_id,
-            name,
-            self.plan.rows[job.image_id][5],
-            self.plan.rows[job.image_id][4],
-            disposition,
-            reason=result.reason_code,
-            error_category=result.error_category,
-        )
-        if fatal:
-            # The stage seam already reduced an unexpected fault; an actor
-            # exception or internal failure stops new dispatch batch-wide.
-            self._failed(job, result, cause="internal_error")
-            return None
-        if result.status == "failed":
-            self._failed(job, result)
-            return None
-        return result
-
-    def _abort_resolved(self, job: _ImageJob) -> bool:
-        """Did this stage's own outcome already finalize the image?"""
-        return self._finalized.get(job.image_id) is not None
+        with self._condition:
+            finalizer = next(
+                (
+                    thread
+                    for thread in self._finalizer_threads
+                    if thread.name == f"image-clarus-finalize-{job.image_id}"
+                ),
+                None,
+            )
+        if finalizer is not None:
+            finalizer.join()
 
     def _resolved(self) -> tuple[tuple[Any, Callable, Callable], ...]:
         if self._override is not None:
             inspect_stage, execute_stage = self._override
             return tuple((stage, inspect_stage, execute_stage) for stage in self.stages)
         return _stage_functions(self.plan)
-
-    def _run(
-        self,
-        job: _ImageJob,
-        resolved: tuple[Any, Callable, Callable],
-        stage_index: int,
-        services: Any,
-        *,
-        confirmation: bool = False,
-        resume: Any = None,
-    ) -> tuple[StageResult, bool] | WorkRequired | None:
-        stage, inspect_stage, execute_stage = resolved
-        transport = ChildProvider(self.stop, cancelled=self._dispatch_closed)
-        with self._condition:
-            self._children[job.image_id] = transport
-        try:
-            step = _run_stage(
-                image_id=job.image_id,
-                row=self.plan.rows[job.image_id],
-                stage_index=stage_index,
-                stage=stage,
-                inspect_stage=inspect_stage,
-                execute_stage=execute_stage,
-                services=services,
-                config=self.config,
-                emitter=self.emitter,
-                stop=self.stop,
-                # A confirmation has no transport at all: it cannot issue live
-                # work even by falling back, so it can only inspect or defer.
-                call_provider=None if confirmation else transport.call,
-                submit_provider=None
-                if confirmation
-                else (lambda step: self._submit(job, stage_index, transport, step)),
-                await_provider=None
-                if confirmation
-                else (lambda pending: self._await(job, stage_index, pending)),
-                defer_transformation=confirmation,
-                resume=resume,
-            )
-            if isinstance(step, WorkRequired):
-                # A stage that re-inspects mid-flight can decide again that real
-                # work is required. Either way the continuation is kept and run
-                # by a later turn, never silently dropped.
-                return step
-            result, fatal = step
-        finally:
-            pending = self._pending.get(job.image_id)
-            if pending is not None:
-                if not pending.capacity_released:
-                    self._request_ledger.cancel_and_join(pending)
-                    self._request_ledger.poll_ready(self.stage_names[stage_index])
-                self._request_ledger.retire(pending)
-
-                if pending.thread is not None:
-                    with self._condition:
-                        self._transport_threads.discard(pending.thread)
-            transport.terminate()
-            if not transport.cleanup_complete:
-                raise RuntimeError("provider cleanup incomplete")
-            with self._condition:
-                self._children.pop(job.image_id, None)
-                self._pending.pop(job.image_id, None)
-        return result, fatal
-
-    # -- outstanding provider request (A2 §4) ------------------------------
-
-    def _submit(
-        self,
-        job: _ImageJob,
-        stage_index: int,
-        transport: ChildProvider,
-        request: Any,
-    ) -> _PendingRequest:
-        """Admit one request and hand it to a transport thread.
-
-        The actor keeps its queue: it does not wait here, so confirmations for
-        other images continue to be serviced while this request is outstanding.
-        """
-        continuation = (
-            job.image_id,
-            self.stage_names[stage_index],
-            self.plan.rows[job.image_id][5],
-        )
-        key = (continuation, request.request_id)
-        with self._condition:
-            previous = self._pending.get(job.image_id)
-            if previous is not None:
-                if not previous.consumed:
-                    raise RuntimeError("retry before prior request was accepted")
-                self._request_ledger.retire(previous)
-                self._pending.pop(job.image_id, None)
-            pending = self._request_ledger.reserve(key, request)
-            if pending is None:
-                if self._closed or (
-                    self.stop is not None and self.stop.signum is not None
-                ):
-                    raise _RequestReservationClosed("request dispatch is closed")
-                raise RuntimeError("request capacity unavailable")
-            pending.provider = transport
-            self._pending[job.image_id] = pending
-        return pending
-
-    def _await(
-        self, job: _ImageJob, stage_index: int, pending: _PendingRequest
-    ) -> ProviderResult:
-        """Wait for an outstanding request, servicing confirmations meanwhile.
-
-        While this image's request is outstanding the actor admits only
-        lightweight confirmations for other images: no second inference, no
-        second transformation or publication, and stop is checked before each
-        one. An interruption ends the wait so the caller can abandon the image.
-
-        A confirmation is inspection only. If the confirmed image's stage turns
-        out to need real work, it is returned to the queue and picked up when
-        this request has finished, so this stage never has two live requests.
-        """
-        confirmations = 0
-        result = None
-        with self._condition:
-            if pending.thread is None and not pending.done.is_set():
-                # Registration and start are atomic with shutdown's helper
-                # snapshot; start follows the admitted request event.
-                self._request_ledger.launch(pending)
-                if pending.thread is not None and pending.started:
-                    self._transport_threads.add(pending.thread)
-        while result is None:
-            ready = self._request_ledger.poll_ready(self.stage_names[stage_index])
-            if pending in ready:
-                result = self._request_ledger.accept(pending)
-                if result is not None:
-                    break
-            with self._condition:
-                if self._closed or self._interrupting():
-                    break
-                other = self._dequeue_confirmation_locked(stage_index)
-            if other is None:
-                if pending.done.is_set():
-                    # poll_ready can defer a done-but-still-exiting transport.
-                    # Wait on the condition with a timeout rather than the set
-                    # event, whose wait would return immediately and spin.
-                    with self._condition:
-                        self._condition.wait(timeout=0.01)
-                else:
-                    pending.done.wait(0.01)
-                continue
-            confirmations += 1
-            try:
-                self._confirm(other, stage_index)
-            except Exception:
-                with self._condition:
-                    self._actor_error = True
-                self._close_dispatch("internal_error")
-                raise
-            finally:
-                self._finish_if_interrupted(other, stage_index)
-            if confirmations >= CONFIRMATION_RUN_LIMIT:
-                # Bounded arbitration: the run ends, the request does not. This
-                # is a yield to ready work, never a reason to abandon inference.
-                confirmations = 0
-                pending.done.wait(0.01)
-        if result is None:
-            # Either interrupted or abandoned; report it as interruption so the
-            # stage seam records one truthful outcome instead of a false result.
-            return ProviderResult(
-                pending.request.request_id, error_category="interrupted"
-            )
-        return result
-
-    def _dequeue_confirmation_locked(self, stage_index: int) -> _ImageJob | None:
-        """Return one confirmation-ready job without consuming deferred work.
-
-        A confirmed ``WorkRequired`` job remains on its actor's ordinary queue
-        with its saved continuation. It is transformation work, not another
-        confirmation candidate, until the outstanding request completes.
-        """
-        name = self.stage_names[stage_index]
-        queued_count = len(self._queues[name])
-        for _ in range(queued_count):
-            image_id = self._queues[name].popleft()
-            if image_id in self._deferred:
-                # Keep this job in FIFO rotation for the normal actor turn that
-                # resumes its saved continuation after capacity is available.
-                self._queues[name].append(image_id)
-                continue
-            self._queued.discard(image_id)
-            other = self._jobs.get(image_id)
-            if other is None or image_id in self._finalized:
-                continue
-            self._active.add(image_id)
-            return other
-        return None
-
-    def _confirm(self, job: _ImageJob, stage_index: int) -> None:
-        """Service one confirmation: inspection only, never a live request.
-
-        `Terminal` records the real stage outcome through the normal path.
-        `WorkRequired` is deferred: the image keeps its continuation and returns
-        to this stage's queue, so it is transformed once capacity is free.
-        """
-        self._process(job, stage_index, confirmation=True)
-        with self._condition:
-            if job.image_id in self._deferred and job.image_id not in self._finalized:
-                self._queued.add(job.image_id)
-                self._queues[self.stage_names[stage_index]].append(job.image_id)
-                self._condition.notify_all()
 
     def _open_services(self, job: _ImageJob) -> Any:
         row = self.plan.rows[job.image_id]
@@ -2264,9 +2321,23 @@ class _ConcurrentCoordinator:
             self._finalize_locked(job)
 
     def _finalize_locked(self, job: _ImageJob) -> None:
-        if self._finalized.get(job.image_id) is not None:
+        """Claim finalization once; run state I/O outside the condition."""
+        image_id = job.image_id
+        if image_id in self._finalized or image_id in self._finalizing:
             return
-        row = self.plan.rows[job.image_id]
+        self._finalizing.add(image_id)
+        thread = threading.Thread(
+            target=self._finalize_claimed,
+            args=(job,),
+            name=f"image-clarus-finalize-{image_id}",
+            daemon=True,
+        )
+        self._finalizer_threads.add(thread)
+        thread.start()
+
+    def _finalize_claimed(self, job: _ImageJob) -> None:
+        image_id = job.image_id
+        row = self.plan.rows[image_id]
         image_path = row[0]
         order = {name: index for index, name in enumerate(self.stage_names)}
         seen: dict[str, StageOutcome] = {}
@@ -2282,7 +2353,8 @@ class _ConcurrentCoordinator:
             for outcome in outcomes
             if outcome.result is not None and outcome.disposition != "not_attempted"
         )
-        services = self._services.pop(job.image_id, None)
+        with self._condition:
+            services = self._services.pop(image_id, None)
         diagnostics: tuple[str, ...] = ()
         state_outcome = "not_required"
         stop_signum = self.stop.signum if self.stop is not None else None
@@ -2298,20 +2370,30 @@ class _ConcurrentCoordinator:
                     stop=self.stop,
                     on_diagnostic=lambda operation: self.emitter.emit(
                         "state_diagnostic",
-                        image_id=job.image_id,
+                        image_id=image_id,
                         error_category=operation,
                         reason_code=operation,
                     ),
                 )
                 diagnostics = tuple(services.diagnostics)
                 state_outcome = "diagnostic" if diagnostics else "closed"
+        except Exception:  # noqa: BLE001 - optional state must not hide primary result
+            state_outcome = "diagnostic"
+            if "finalization" not in diagnostics:
+                diagnostics += ("finalization",)
+                self.emitter.emit(
+                    "state_diagnostic",
+                    image_id=image_id,
+                    error_category="finalization",
+                    reason_code="finalization",
+                )
         finally:
             if services is not None and getattr(services, "state", None) is not None:
-                services.state.close()
-        self.emitter.emit(
-            "image_finalized", image_id=job.image_id, state_outcome=state_outcome
-        )
-        self._finalized[job.image_id] = ImageExecutionResult(
+                try:
+                    services.state.close()
+                except Exception:  # noqa: BLE001 - close state once despite optional failure
+                    state_outcome = "diagnostic"
+        result = ImageExecutionResult(
             image_path,
             row[4],
             outcomes,
@@ -2319,10 +2401,21 @@ class _ConcurrentCoordinator:
             state_outcome,
             diagnostics,
         )
-        self._owners.pop(job.image_id, None)
-        self._active.discard(job.image_id)
-        self._queued.discard(job.image_id)
-        self._condition.notify_all()
+        try:
+            self.emitter.emit(
+                "image_finalized", image_id=image_id, state_outcome=state_outcome
+            )
+        except BaseException:  # noqa: BLE001 - reconcile despite observer failure
+            self._actor_error = True
+        finally:
+            with self._condition:
+                self._finalized[image_id] = result
+                self._finalizing.discard(image_id)
+                self._owners.pop(image_id, None)
+                self._active.discard(image_id)
+                self._queued.discard(image_id)
+                self._condition.notify_all()
+                self._finalizer_threads.discard(threading.current_thread())
 
     # -- run and shutdown --------------------------------------------------
 
@@ -2338,9 +2431,9 @@ class _ConcurrentCoordinator:
 
     def run(self, *, drain_timeout: float | None) -> BatchExecutionResult:
         self._drain_timeout = drain_timeout
+        self.seed()
         for thread in self._threads:
             thread.start()
-        self.seed()
         # Drain in parallel with the finalization loop: a stalled protected
         # publication must be reported at its deadline instead of making
         # shutdown wait on an image that operation holds.

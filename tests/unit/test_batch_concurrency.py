@@ -1138,12 +1138,24 @@ def test_dispatch_closing_between_dequeue_and_execution_stays_locked(
 def test_dequeued_later_stage_is_settled_after_prior_stage_completed(tmp_path):
     """A prior completed outcome does not erase later-actor ownership."""
     image = _images(tmp_path, ["only.jpg"])[0]
+
+    def json_inspect(*_args, **_kwargs):
+        coordinator._close_dispatch("stage_failure")
+        return WorkRequired("json", image, SimpleNamespace(image=image))
+
     stages = (
         _stage(
             "desc", lambda *_args, **_kwargs: Terminal(StageResult("desc", "completed"))
         ),
-        _stage(
-            "json", lambda *_args, **_kwargs: Terminal(StageResult("json", "completed"))
+        SimpleNamespace(
+            name="json",
+            uses_llm=False,
+            skip_if_valid_output_exists=False,
+            predicted_output_exists=lambda _image: False,
+            inspect=json_inspect,
+            start_or_resume=lambda context, _result: WorkRequired(
+                "json", image, context
+            ),
         ),
     )
     config = _config(policy="abort")
@@ -1163,21 +1175,13 @@ def test_dequeued_later_stage_is_settled_after_prior_stage_completed(tmp_path):
     )
     coordinator.seed()
     job = coordinator._jobs[0]
-    with coordinator._condition:
-        assert coordinator._queues["desc"].popleft() == job.image_id
-        coordinator._queued.discard(job.image_id)
-        coordinator._active.add(job.image_id)
-    coordinator._process(job, 0)
+    # Run the real stage actor turns. The second stage closes dispatch after
+    # dequeue, leaving its in-flight continuation owned by that actor.
+    assert coordinator._actor_turn(0)
     assert [outcome.stage for outcome in job.outcomes] == ["desc"]
+    assert coordinator._actor_turn(1)
 
-    with coordinator._condition:
-        assert coordinator._queues["json"].popleft() == job.image_id
-        coordinator._queued.discard(job.image_id)
-        coordinator._active.add(job.image_id)
-        coordinator._close_dispatch("stage_failure")
-
-    # The previous desc actor runs its finally block after JSON has dequeued the
-    # image. It must not settle JSON's active ownership.
+    # The previous desc actor's cleanup must not settle JSON's active work.
     coordinator._finish_if_interrupted(job, 0)
     assert job.image_id not in coordinator._finalized
 
@@ -1213,7 +1217,6 @@ def test_completed_transport_releases_stage_slot_before_waking_retry(
         read_envelope=batch_execution._read_envelope,
         override=None,
     )
-    job = batch_execution._ImageJob(0, plan.rows[0][0])
     join_entered = threading.Event()
     allow_join = threading.Event()
     popen_calls = []
@@ -1264,10 +1267,13 @@ def test_completed_transport_releases_stage_slot_before_waking_retry(
         },
         "retry",
     )
-    first = coordinator._submit(job, 0, transport, first_request)
-    assert first.thread is None, "reservation must precede transport launch"
-    with coordinator._condition:
-        coordinator._request_ledger.launch(first)
+    continuation = (0, "desc", 0)
+    first = coordinator._request_ledger.reserve(
+        (continuation, first_request.request_id), first_request
+    )
+    assert first is not None
+    first.provider = transport
+    coordinator._request_ledger.launch(first)
     assert first.thread is not None
     original_join = first.thread.join
 
@@ -1280,10 +1286,17 @@ def test_completed_transport_releases_stage_slot_before_waking_retry(
     # retain occupancy until join and adapter cleanup are both confirmed.
     first.thread.join = gated_join
     results = {}
-    waiter = threading.Thread(
-        target=lambda: results.setdefault("first", coordinator._await(job, 0, first)),
-        daemon=True,
-    )
+
+    def accept_first():
+        while True:
+            ready = coordinator._request_ledger.poll_ready("desc")
+            if ready:
+                result = coordinator._request_ledger.accept(ready[0])
+                results["first"] = result
+                return
+            time.sleep(0.01)
+
+    waiter = threading.Thread(target=accept_first, daemon=True)
     waiter.start()
     try:
         assert join_entered.wait(5), "the completed transport was not joined"
@@ -1302,14 +1315,25 @@ def test_completed_transport_releases_stage_slot_before_waking_retry(
     coordinator._request_ledger.retire(first)
 
     retry_transport = ChildProvider()
-    retry = coordinator._submit(job, 0, retry_transport, retry_request)
+    retry = coordinator._request_ledger.reserve(
+        (continuation, retry_request.request_id), retry_request
+    )
+    assert retry is not None
+    retry.provider = retry_transport
+    coordinator._request_ledger.launch(retry)
     try:
-        result = coordinator._await(job, 0, retry)
+        while True:
+            ready = coordinator._request_ledger.poll_ready("desc")
+            if ready:
+                result = coordinator._request_ledger.accept(ready[0])
+                break
+            time.sleep(0.01)
     finally:
         if not retry.retired:
             coordinator._request_ledger.retire(retry)
         retry_transport.terminate()
 
+    assert result is not None
     assert result.content == "response-2"
     assert retry.capacity_released and retry.cleanup_complete and retry.consumed
     assert coordinator._request_ledger.occupied["desc"] == 0
