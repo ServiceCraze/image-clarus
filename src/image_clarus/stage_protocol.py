@@ -260,14 +260,19 @@ def drive(
         if defer_transformation and isinstance(step, WorkRequired):
             return step
         if isinstance(step, Request):
-            driver.request_started(step)
             payload = step.private_payload
             if submit_provider is not None and await_provider is not None:
+                # The concurrent adapter reserves ownership in submit_provider.
+                # Emit the admitted request fact only after that reservation,
+                # then let await_provider launch the transport.
                 pending = submit_provider(step)
+                driver.request_started(step)
                 result = await_provider(pending)
             elif call_provider is not None:
+                driver.request_started(step)
                 result = call_provider(step)
             else:
+                driver.request_started(step)
                 client = services.provider_factory(
                     payload["provider"], payload["model"]
                 )

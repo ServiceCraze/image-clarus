@@ -1191,49 +1191,214 @@ def test_dequeued_later_stage_is_settled_after_prior_stage_completed(tmp_path):
     assert finalized.stages[1].reason_code == "batch_aborted"
 
 
-def test_completed_transport_releases_stage_slot_before_waking_retry(monkeypatch):
-    """A completed response may immediately submit its validation retry."""
-    entered_set = threading.Event()
-    allow_set_return = threading.Event()
+def test_completed_transport_releases_stage_slot_before_waking_retry(
+    monkeypatch, tmp_path
+):
+    """A retry reacquires capacity only after adapter cleanup and thread join."""
+    from image_clarus.provider_frame import encode_frame
+    from image_clarus.stage_protocol import Request
 
-    class GateEvent:
-        def set(self):
-            entered_set.set()
-            allow_set_return.wait(10)
+    config = _config()
+    plan = _plan([_images(tmp_path, ["retry.jpg"])[0]], config)
+    coordinator = batch_execution._ConcurrentCoordinator(
+        plan=plan,
+        emitter=batch_execution._Emitter(None),
+        stop=None,
+        config=config,
+        cwd=tmp_path / "cwd",
+        memory_pool=batch_execution.MemoryStoragePool(),
+        policy="continue",
+        gate=PublicationGate(),
+        base_services=SimpleNamespace(artifacts=ArtifactService()),
+        read_envelope=batch_execution._read_envelope,
+        override=None,
+    )
+    job = batch_execution._ImageJob(0, plan.rows[0][0])
+    join_entered = threading.Event()
+    allow_join = threading.Event()
+    popen_calls = []
 
-        def wait(self, _timeout=None):
-            return entered_set.is_set()
+    class FakeChild:
+        def __init__(self, reply):
+            read_fd, write_fd = os.pipe()
+            self._stdin_reader = read_fd
+            self.stdin = os.fdopen(write_fd, "wb", buffering=0)
+            self.stdout = _PipeOut(encode_frame({"category": None, "content": reply}))
+            self.returncode = 0
 
-    class ControlledPending:
-        def __init__(self, image_id, request):
-            self.image_id = image_id
-            self.request = request
-            self.result = None
-            self.done = GateEvent()
+        def poll(self):
+            return 0
 
-    class ImmediateTransport:
-        def call(self, request):
-            return ProviderResult(request.request_id, content="valid")
+        def wait(self, timeout=None):
+            if self._stdin_reader is not None:
+                os.close(self._stdin_reader)
+                self._stdin_reader = None
+            return 0
 
-    coordinator = object.__new__(batch_execution._ConcurrentCoordinator)
-    coordinator._condition = threading.Condition()
-    coordinator._stage_requests = {}
-    coordinator._pending = {}
-    coordinator._transport_threads = set()
-    coordinator.stage_names = ("desc",)
-    monkeypatch.setattr(batch_execution, "_PendingRequest", ControlledPending)
-    job = SimpleNamespace(image_id=0)
-    first_request = SimpleNamespace(request_id=("image", "desc", 0, "first"))
-    retry_request = SimpleNamespace(request_id=("image", "desc", 1, "retry"))
+        def kill(self):
+            return None
 
-    coordinator._submit(job, 0, ImmediateTransport(), first_request)
+    def fake_popen(*_args, **_kwargs):
+        popen_calls.append(len(popen_calls) + 1)
+        return FakeChild(f"response-{len(popen_calls)}")
+
+    monkeypatch.setattr(batch_execution.subprocess, "Popen", fake_popen)
+    transport = ChildProvider()
+    first_request = Request(
+        ("retry.jpg", "desc", 0, "first"),
+        "image",
+        {
+            "provider": {"timeout_seconds": 5},
+            "model": {"model_id": "synthetic"},
+            "arguments": {"image_bytes": b"synthetic"},
+        },
+        "first",
+    )
+    retry_request = Request(
+        ("retry.jpg", "desc", 0, "retry"),
+        "image",
+        {
+            "provider": {"timeout_seconds": 5},
+            "model": {"model_id": "synthetic"},
+            "arguments": {"image_bytes": b"synthetic"},
+        },
+        "retry",
+    )
+    first = coordinator._submit(job, 0, transport, first_request)
+    assert first.thread is None, "reservation must precede transport launch"
+    with coordinator._condition:
+        coordinator._request_ledger.launch(first)
+    assert first.thread is not None
+    original_join = first.thread.join
+
+    def gated_join(timeout=None):
+        join_entered.set()
+        assert allow_join.wait(5), "test did not release transport-thread join"
+        return original_join(timeout)
+
+    # Gate the real registered transport thread's join. The real ledger must
+    # retain occupancy until join and adapter cleanup are both confirmed.
+    first.thread.join = gated_join
+    results = {}
+    waiter = threading.Thread(
+        target=lambda: results.setdefault("first", coordinator._await(job, 0, first)),
+        daemon=True,
+    )
+    waiter.start()
     try:
-        assert entered_set.wait(5), "the first transport did not complete"
-        # `done.set()` is deliberately held. The new request must still be
-        # admitted because the completed request released the stage slot first.
-        coordinator._submit(job, 0, ImmediateTransport(), retry_request)
+        assert join_entered.wait(5), "the completed transport was not joined"
+        assert transport.cleanup_complete
+        assert not first.capacity_released
+        assert coordinator._request_ledger.occupied["desc"] == 1
+        assert not coordinator._request_ledger.has_capacity("desc")
+        assert len(popen_calls) == 1, "retry launched before prior join completed"
     finally:
-        allow_set_return.set()
+        allow_join.set()
+        waiter.join(10)
+
+    assert not waiter.is_alive()
+    assert results["first"].content == "response-1"
+    assert first.capacity_released and first.consumed
+    coordinator._request_ledger.retire(first)
+
+    retry_transport = ChildProvider()
+    retry = coordinator._submit(job, 0, retry_transport, retry_request)
+    try:
+        result = coordinator._await(job, 0, retry)
+    finally:
+        if not retry.retired:
+            coordinator._request_ledger.retire(retry)
+        retry_transport.terminate()
+
+    assert result.content == "response-2"
+    assert retry.capacity_released and retry.cleanup_complete and retry.consumed
+    assert coordinator._request_ledger.occupied["desc"] == 0
+    assert len(popen_calls) == 2
+
+
+def test_request_ledger_validates_identity_and_rejects_retired_key_reuse():
+    from image_clarus.stage_protocol import Request
+
+    ledger = batch_execution._RequestLedger({"desc": 1}, threading.Condition())
+    request = Request((0, "desc", 1, "nonce"), "image", {}, None)
+    key = ((0, "desc", 1), request.request_id)
+    with pytest.raises(RuntimeError, match="identity"):
+        ledger.reserve(key, Request((0, "desc", 1), "image", {}, None))
+    with pytest.raises(RuntimeError, match="key"):
+        ledger.reserve(((0, "desc"), request.request_id), request)
+
+    pending = ledger.reserve(key, request)
+    assert pending is not None
+    pending.cancelled = True
+    pending.capacity_released = True
+    pending.cleanup_complete = True
+    ledger.retire(pending)
+    with pytest.raises(RuntimeError, match="reused"):
+        ledger.reserve(key, request)
+
+
+def test_stop_before_reservation_creates_no_request_or_event():
+    from image_clarus.stage_protocol import Request
+
+    stop = SimpleNamespace(signum=15)
+    ledger = batch_execution._RequestLedger(
+        {"desc": 1}, threading.Condition(), stop=stop
+    )
+    request = Request((0, "desc", 0, "nonce"), "image", {}, None)
+    assert ledger.reserve(((0, "desc", 0), request.request_id), request) is None
+    assert ledger.pending == {}
+    assert ledger.occupied["desc"] == 0
+
+
+def test_close_after_reservation_before_launch_reports_one_interrupted_result():
+    from image_clarus.stage_protocol import Request
+
+    ledger = batch_execution._RequestLedger({"desc": 1}, threading.Condition())
+    request = Request((0, "desc", 0, "nonce"), "image", {}, None)
+    pending = ledger.reserve(((0, "desc", 0), request.request_id), request)
+    assert pending is not None
+    pending.provider = ChildProvider()
+    ledger.close()
+    ledger.launch(pending)
+    assert pending.thread is None
+    assert pending.result == ProviderResult(
+        request.request_id, error_category="interrupted"
+    )
+    assert ledger.poll_ready("desc") == (pending,)
+    assert ledger.occupied["desc"] == 0
+
+
+def test_fatal_transport_cleanup_is_retained_by_shutdown_ledger():
+    from image_clarus.stage_protocol import Request
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class UncleanProvider:
+        cleanup_complete = False
+
+        def call(self, request):
+            entered.set()
+            release.wait(5)
+            return ProviderResult(request.request_id, content="ok")
+
+        def terminate(self):
+            return None
+
+    ledger = batch_execution._RequestLedger({"desc": 1}, threading.Condition())
+    request = Request((0, "desc", 0, "nonce"), "image", {}, None)
+    pending = ledger.reserve(((0, "desc", 0), request.request_id), request)
+    assert pending is not None
+    pending.provider = UncleanProvider()
+    ledger.launch(pending)
+    assert entered.wait(5)
+    ledger.close()
+    release.set()
+    pending.thread.join(5)
+    with pytest.raises(RuntimeError, match="cleanup"):
+        ledger.drain()
+    assert ledger.pending[pending.key] is pending
+    assert ledger.occupied["desc"] == 1
 
 
 def test_worker_exception_aborts_without_hiding_outcomes(tmp_path):

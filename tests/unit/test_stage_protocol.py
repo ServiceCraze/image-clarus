@@ -591,10 +591,15 @@ def test_drive_adapter_precedence_complete_pairs_then_partial_fallback():
         services,
         submit_provider=lambda req: events.append(("submit", req)) or "pending",
         await_provider=lambda pending: events.append(("await", pending)) or result,
+        on_provider_request=lambda req: events.append(("started", req)),
         call_provider=lambda _req: pytest.fail("call_provider selected"),
     )
     assert actual == "provider result"
-    assert events == [("submit", request), ("await", "pending")]
+    assert events == [
+        ("submit", request),
+        ("started", request),
+        ("await", "pending"),
+    ]
 
     events.clear()
     actual = drive(

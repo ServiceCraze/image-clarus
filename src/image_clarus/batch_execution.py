@@ -491,6 +491,8 @@ def _run_stage(
         if not isinstance(result, StageResult) or result.stage != stage.name:
             raise TypeError("invalid stage terminal result")
         return result, False
+    except _RequestReservationClosed:
+        return StageResult(stage.name, "skipped", reason_code="interrupted"), False
     except PublicationRefused:
         # No file was replaced: the stage is interrupted, not failed.
         return StageResult(stage.name, "skipped", reason_code="interrupted"), False
@@ -720,12 +722,25 @@ class ChildProvider:
         self.stop = stop
         self._cancelled = cancelled
         self._lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
         self._process: subprocess.Popen | None = None
         self._deadline: float | None = None
         self._exhausted = False
         self._unreaped = False
         self._helper_threads: set[threading.Thread] = set()
+        self._cleanup_in_progress = False
         self._startup_allowance = CHILD_STARTUP_ALLOWANCE_SECONDS
+
+    @property
+    def cleanup_complete(self) -> bool:
+        """Whether this provider owns no process, helper, or cleanup in flight."""
+        with self._lock:
+            return (
+                self._process is None
+                and not self._helper_threads
+                and not self._unreaped
+                and not self._cleanup_in_progress
+            )
 
     def _is_cancelled(self) -> bool:
         return (self.stop is not None and self.stop.signum is not None) or (
@@ -877,9 +892,9 @@ class ChildProvider:
             except (OSError, ValueError):
                 return
             finally:
+                # Completion is not termination: cleanup owns this handle until
+                # terminate() joins the helper and confirms it is no longer alive.
                 finished.set()
-                with self._lock:
-                    self._helper_threads.discard(threading.current_thread())
 
         worker = threading.Thread(
             target=exchange, name="image-clarus-pipe-exchange", daemon=True
@@ -889,7 +904,18 @@ class ChildProvider:
         # after registration but before `start()` makes it joinable.
         with self._lock:
             self._helper_threads.add(worker)
-            worker.start()
+            try:
+                worker.start()
+            except Exception:  # noqa: BLE001 - failed helper launch
+                # start() can fail before the Thread is joinable. Remove that
+                # never-started handle while still serialized with terminate().
+                self._helper_threads.discard(worker)
+                return None
+            except BaseException:
+                # Preserve fatal exceptions, but never strand an unjoinable
+                # registration that cleanup would later try to join.
+                self._helper_threads.discard(worker)
+                raise
         while True:
             if finished.wait(0.01):
                 return outcome.get("frame")
@@ -999,38 +1025,51 @@ class ChildProvider:
         may not become reapable immediately, and the actor must never wait on it
         longer than the reap allowance.
         """
-        with self._lock:
-            process, self._process = self._process, None
-        if process is None:
-            return
-        try:
-            if process.poll() is None:
-                process.kill()
-        except OSError:
-            pass
-        # Reap before closing: a stream another thread is blocked in cannot be
-        # closed without waiting for that thread, which would undo the bound.
-        try:
-            process.wait(timeout=CHILD_REAP_ALLOWANCE_SECONDS)
-        except subprocess.TimeoutExpired:
-            self._unreaped = True
-        except OSError:
-            self._unreaped = True
-        for stream in (process.stdin, process.stdout):
-            try:
-                if stream is not None and not stream.closed:
-                    stream.close()
-            except (OSError, ValueError):
-                pass
-        # Windows exchange helpers are child-owned I/O too. Once the child is
-        # terminated and its streams are closed they must finish before the
-        # transport result is accepted; a bounded failure is surfaced above.
-        with self._lock:
-            helpers = tuple(self._helper_threads)
-        for helper in helpers:
-            helper.join(timeout=CHILD_REAP_ALLOWANCE_SECONDS)
-            if helper.is_alive():
-                self._unreaped = True
+        with self._cleanup_lock:
+            with self._lock:
+                self._cleanup_in_progress = True
+                process = self._process
+                helpers = tuple(self._helper_threads)
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                except OSError:
+                    pass
+                # Reap before closing: a stream another thread is blocked in
+                # cannot be closed without waiting for that thread.
+                reaped = False
+                try:
+                    process.wait(timeout=CHILD_REAP_ALLOWANCE_SECONDS)
+                    reaped = True
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+                for stream in (process.stdin, process.stdout):
+                    try:
+                        if stream is not None and not stream.closed:
+                            stream.close()
+                    except (OSError, ValueError):
+                        pass
+                if reaped:
+                    with self._lock:
+                        if self._process is process:
+                            self._process = None
+                        self._unreaped = False
+                else:
+                    with self._lock:
+                        self._unreaped = True
+            for helper in helpers:
+                helper.join(timeout=CHILD_REAP_ALLOWANCE_SECONDS)
+            with self._lock:
+                alive_helpers = {
+                    thread for thread in self._helper_threads if thread.is_alive()
+                }
+                self._helper_threads.intersection_update(alive_helpers)
+                if alive_helpers:
+                    self._unreaped = True
+                elif self._process is None:
+                    self._unreaped = False
+                self._cleanup_in_progress = False
 
 
 class _PendingRequest:
@@ -1042,13 +1081,346 @@ class _PendingRequest:
     completion signal.
     """
 
-    __slots__ = ("done", "image_id", "request", "result")
+    __slots__ = (
+        "cancelled",
+        "capacity_released",
+        "cleanup_complete",
+        "consumed",
+        "done",
+        "fatal_error",
+        "image_id",
+        "key",
+        "provider",
+        "request",
+        "result",
+        "result_reported",
+        "retired",
+        "started",
+        "thread",
+    )
 
-    def __init__(self, image_id: int, request: Any) -> None:
+    def __init__(
+        self,
+        key: tuple,
+        image_id: int,
+        request: Request,
+        provider: ChildProvider | None = None,
+    ):
+        self.key = key
         self.image_id = image_id
         self.request = request
+        self.provider = provider
+        self.thread: threading.Thread | None = None
         self.done = threading.Event()
         self.result: ProviderResult | None = None
+        self.cleanup_complete = False
+        self.cancelled = False
+        self.capacity_released = False
+        self.result_reported = False
+        self.consumed = False
+        self.retired = False
+        self.started = False
+        self.fatal_error: str | None = None
+
+
+class _RequestReservationClosed(RuntimeError):
+    """The request lost the stop/dispatch race before admission."""
+
+
+class _RequestLedger:
+    """Request-keyed per-stage capacity and transport ownership registry."""
+
+    def __init__(
+        self, limits: Mapping[str, int], condition: threading.Condition, *, stop=None
+    ):
+        if any(type(value) is not int or value < 1 for value in limits.values()):
+            raise ValueError("request limits must be positive integers")
+        self.limits = dict(limits)
+        self.condition = condition
+        self.stop = stop
+        self.pending: dict[tuple, _PendingRequest] = {}
+        self.occupied = dict.fromkeys(self.limits, 0)
+        self.live_attempt: dict[tuple, tuple] = {}
+        self.completed: dict[str, deque[tuple]] = {
+            name: deque() for name in self.limits
+        }
+        self.closed = False
+        self.retired_keys: set[tuple] = set()
+
+    def has_capacity(self, stage_name: str) -> bool:
+        with self.condition:
+            if stage_name not in self.limits:
+                raise RuntimeError("unknown request-ledger stage")
+            return (
+                not self.closed and self.occupied[stage_name] < self.limits[stage_name]
+            )
+
+    def reserve(self, key: tuple, request: Request) -> _PendingRequest | None:
+        if (
+            not isinstance(key, tuple)
+            or len(key) != 2
+            or not isinstance(key[0], tuple)
+            or len(key[0]) != 3
+        ):
+            raise RuntimeError("invalid provider request key")
+        continuation, request_id = key
+        image_id, stage_name, generation = continuation
+        if (
+            type(image_id) is not int
+            or image_id < 0
+            or not isinstance(stage_name, str)
+            or type(generation) is not int
+            or generation < 0
+            or not isinstance(request_id, tuple)
+            or len(request_id) < 4
+            or type(request_id[2]) is not int
+            or request_id[2] < 0
+            or not isinstance(request_id[-1], str)
+            or not isinstance(request, Request)
+            or request.request_id != request_id
+        ):
+            raise RuntimeError("provider request identity mismatch")
+        with self.condition:
+            if stage_name not in self.limits:
+                raise RuntimeError("unknown request-ledger stage")
+            if self.closed or (self.stop is not None and self.stop.signum is not None):
+                return None
+            if key in self.retired_keys:
+                raise RuntimeError("retired provider request key reused")
+            if key in self.pending or continuation in self.live_attempt:
+                raise RuntimeError("duplicate live provider request")
+            if self.occupied[stage_name] >= self.limits[stage_name]:
+                return None
+            pending = _PendingRequest(key, image_id, request)
+            self.pending[key] = pending
+            self.live_attempt[continuation] = key
+            self.occupied[stage_name] += 1
+            return pending
+
+    def launch(self, pending: _PendingRequest) -> None:
+        with self.condition:
+            if self.pending.get(pending.key) is not pending or pending.started:
+                raise RuntimeError("invalid request launch")
+            if pending.provider is None:
+                raise RuntimeError("request provider was not attached")
+            provider = pending.provider
+            if self.closed or (self.stop is not None and self.stop.signum is not None):
+                pending.cancelled = True
+                pending.result = ProviderResult(
+                    pending.request.request_id, error_category="interrupted"
+                )
+                # No transport target has run, so no provider resource exists.
+                pending.cleanup_complete = True
+                pending.done.set()
+                self.condition.notify_all()
+                return
+
+            def run_transport() -> None:
+                try:
+                    try:
+                        pending.result = provider.call(pending.request)
+                    except Exception:  # noqa: BLE001 - transport errors are request local
+                        pending.result = ProviderResult(
+                            pending.request.request_id,
+                            error_category="provider_unavailable",
+                        )
+                    except BaseException:  # noqa: BLE001 - fatal transport infrastructure
+                        pending.fatal_error = "provider transport failed"
+                finally:
+                    try:
+                        provider.terminate()
+                    except BaseException:  # noqa: BLE001 - ownership cannot be released
+                        pending.fatal_error = "provider cleanup failed"
+                    try:
+                        pending.cleanup_complete = provider.cleanup_complete
+                    except BaseException:  # noqa: BLE001 - ownership remains uncertain
+                        pending.cleanup_complete = False
+                        pending.fatal_error = (
+                            pending.fatal_error or "provider cleanup failed"
+                        )
+                    if not pending.cleanup_complete:
+                        pending.fatal_error = (
+                            pending.fatal_error or "provider cleanup incomplete"
+                        )
+                    # Publish completion and wake waiters even if transport or
+                    # cleanup crossed a BaseException boundary. Fatal requests
+                    # keep their slot and ownership handles until shutdown.
+                    pending.done.set()
+                    with self.condition:
+                        self.condition.notify_all()
+
+            thread = threading.Thread(
+                target=run_transport,
+                name=f"image-clarus-provider-{pending.key[0][1]}",
+                daemon=True,
+            )
+            pending.thread = thread
+            pending.started = True
+            try:
+                # Registration-before-start is serialized with close/drain.
+                thread.start()
+            except Exception:  # noqa: BLE001 - failed transport thread start
+                pending.started = False
+                pending.thread = None
+                pending.result = ProviderResult(
+                    pending.request.request_id,
+                    error_category="provider_unavailable",
+                )
+                # Thread.start failed before the transport target could run.
+                pending.cleanup_complete = True
+                pending.done.set()
+            self.condition.notify_all()
+
+    def poll_ready(self, stage_name: str) -> tuple[_PendingRequest, ...]:
+        with self.condition:
+            if stage_name not in self.limits:
+                raise RuntimeError("unknown request-ledger stage")
+            candidates = tuple(
+                item
+                for item in self.pending.values()
+                if item.key[0][1] == stage_name and item.done.is_set()
+            )
+        ready = []
+        for item in candidates:
+            thread = item.thread
+            if thread is not None:
+                if not item.started:
+                    raise RuntimeError("unstarted transport registered as complete")
+                # done is published in the target's finally block before the
+                # thread has fully returned. Never make the stage actor wait
+                # for that final thread-exit window; a later timed poll will
+                # observe it once it is no longer alive.
+                if thread.is_alive():
+                    continue
+                thread.join()
+            if item.provider is None:
+                raise RuntimeError("request provider was not attached")
+            try:
+                item.provider.terminate()
+                clean = item.provider.cleanup_complete
+            except BaseException:  # noqa: BLE001 - ownership remains uncertain
+                with self.condition:
+                    item.fatal_error = item.fatal_error or "provider cleanup failed"
+                raise RuntimeError("provider cleanup incomplete") from None
+            with self.condition:
+                if self.pending.get(item.key) is not item:
+                    continue
+                if not clean or item.fatal_error is not None:
+                    item.fatal_error = item.fatal_error or "provider cleanup incomplete"
+                    raise RuntimeError("provider cleanup incomplete")
+                item.cleanup_complete = True
+                if not item.capacity_released:
+                    self.occupied[stage_name] -= 1
+                    if self.occupied[stage_name] < 0:
+                        raise RuntimeError("request capacity underflow")
+                    item.capacity_released = True
+                    self.completed[stage_name].append(item.key)
+                    self.condition.notify_all()
+                ready.append(item)
+        return tuple(ready)
+
+    def accept(self, pending: _PendingRequest) -> ProviderResult | None:
+        continuation, _ = pending.key
+        stage_name = continuation[1]
+        with self.condition:
+            if self.closed or (self.stop is not None and self.stop.signum is not None):
+                return None
+            if self.pending.get(pending.key) is not pending:
+                return None
+            if self.live_attempt.get(continuation) != pending.key:
+                raise RuntimeError("request owner registry mismatch")
+            if not pending.capacity_released or not pending.cleanup_complete:
+                raise RuntimeError("request accepted before cleanup completion")
+            if pending.consumed:
+                return None
+            if (
+                pending.result is None
+                or pending.result.request_id != pending.request.request_id
+            ):
+                raise RuntimeError("provider result identity mismatch")
+            pending.consumed = True
+            if stage_name in self.completed:
+                try:
+                    self.completed[stage_name].remove(pending.key)
+                except ValueError:
+                    pass
+            return pending.result
+
+    def close(self) -> tuple[_PendingRequest, ...]:
+        with self.condition:
+            self.closed = True
+            for item in self.pending.values():
+                item.cancelled = True
+            snapshot = tuple(self.pending.values())
+            self.condition.notify_all()
+            return snapshot
+
+    def cancel_and_join(self, pending: _PendingRequest) -> None:
+        pending.cancelled = True
+        if pending.provider is None:
+            raise RuntimeError("request provider was not attached")
+        cleanup_failed = False
+        try:
+            pending.provider.terminate()
+        except BaseException:  # noqa: BLE001 - ownership remains uncertain
+            pending.fatal_error = pending.fatal_error or "provider cleanup failed"
+            cleanup_failed = True
+        thread = pending.thread
+        if thread is not None and pending.started:
+            thread.join()
+        try:
+            pending.provider.terminate()
+            clean = pending.provider.cleanup_complete
+        except BaseException:  # noqa: BLE001 - ownership remains uncertain
+            pending.fatal_error = pending.fatal_error or "provider cleanup failed"
+            clean = False
+        with self.condition:
+            if not clean or cleanup_failed:
+                pending.fatal_error = (
+                    pending.fatal_error or "provider cleanup incomplete"
+                )
+            else:
+                pending.cleanup_complete = True
+            pending.result = pending.result or ProviderResult(
+                pending.request.request_id, error_category="interrupted"
+            )
+            # Cancellation also has to wake waiters when cleanup is fatal; the
+            # retained slot and pending handle prevent unsafe result acceptance.
+            pending.done.set()
+            self.condition.notify_all()
+        if not clean or cleanup_failed:
+            raise RuntimeError("provider cleanup incomplete")
+
+    def retire(self, pending: _PendingRequest) -> None:
+        with self.condition:
+            if pending.retired:
+                return
+            if not pending.capacity_released or not pending.cleanup_complete:
+                raise RuntimeError("cannot retire live request resources")
+            if not (pending.consumed or pending.cancelled):
+                raise RuntimeError("cannot retire an unobserved request result")
+            if self.pending.get(pending.key) is pending:
+                del self.pending[pending.key]
+            self.retired_keys.add(pending.key)
+            continuation = pending.key[0]
+            if self.live_attempt.get(continuation) == pending.key:
+                del self.live_attempt[continuation]
+            pending.retired = True
+
+    def drain(self) -> None:
+        self.close()
+        while True:
+            with self.condition:
+                snapshot = tuple(self.pending.values())
+            if not snapshot:
+                return
+            for pending in snapshot:
+                self.cancel_and_join(pending)
+                if not pending.capacity_released:
+                    # Clean cancelled attempts still release their reserved slot.
+                    self.poll_ready(pending.key[0][1])
+                if pending.consumed or pending.cancelled:
+                    self.retire(pending)
 
 
 class _ImageJob:
@@ -1113,6 +1485,16 @@ class _ConcurrentCoordinator:
         self.stage_names = tuple(stage.name for stage in plan.stages)
         self._override = override
         self._condition = threading.Condition()
+        request_limits = {
+            stage.name: config.get("stages", {})
+            .get(stage.name, {})
+            .get("max_concurrent_requests", 1)
+            for stage in self.stages
+            if stage.uses_llm
+        }
+        self._request_ledger = _RequestLedger(
+            request_limits, self._condition, stop=stop
+        )
         self._queues: dict[str, deque[int]] = {
             name: deque() for name in self.stage_names
         }
@@ -1122,7 +1504,7 @@ class _ConcurrentCoordinator:
         self._finalized: dict[int, ImageExecutionResult] = {}
         self._jobs: dict[int, _ImageJob] = {}
         self._children: dict[int, ChildProvider] = {}
-        self._stage_requests: dict[int, _PendingRequest] = {}
+
         self._deferred: dict[int, Any] = {}
         self._pending: dict[int, _PendingRequest] = {}
         self._services: dict[int, Any] = {}
@@ -1169,6 +1551,7 @@ class _ConcurrentCoordinator:
             # no inference completing after this point can start a new write.
             self.gate.stop()
             self._closed = True
+            self._request_ledger.close()
             if cause in {"signal", "interrupted"} and self._abort_cause is None:
                 self._stopping_cause = "interrupted"
             elif cause == "publication_refused":
@@ -1485,7 +1868,19 @@ class _ConcurrentCoordinator:
                 return step
             result, fatal = step
         finally:
+            pending = self._pending.get(job.image_id)
+            if pending is not None:
+                if not pending.capacity_released:
+                    self._request_ledger.cancel_and_join(pending)
+                    self._request_ledger.poll_ready(self.stage_names[stage_index])
+                self._request_ledger.retire(pending)
+
+                if pending.thread is not None:
+                    with self._condition:
+                        self._transport_threads.discard(pending.thread)
             transport.terminate()
+            if not transport.cleanup_complete:
+                raise RuntimeError("provider cleanup incomplete")
             with self._condition:
                 self._children.pop(job.image_id, None)
                 self._pending.pop(job.image_id, None)
@@ -1505,44 +1900,28 @@ class _ConcurrentCoordinator:
         The actor keeps its queue: it does not wait here, so confirmations for
         other images continue to be serviced while this request is outstanding.
         """
-        pending = _PendingRequest(job.image_id, request)
-        with self._condition:
-            # One outstanding inference *per stage*, not one per batch: a second
-            # stage may hold its own request at the same time.
-            assert stage_index not in self._stage_requests, (
-                "a second inference was admitted for this stage"
-            )
-            self._stage_requests[stage_index] = pending
-            self._pending[job.image_id] = pending
-
-        def run_transport() -> None:
-            try:
-                pending.result = transport.call(request)
-            except Exception:  # noqa: BLE001 - transport never escapes to the actor
-                pending.result = ProviderResult(
-                    request.request_id, error_category="provider_unavailable"
-                )
-            finally:
-                # The actor may immediately issue a validation retry once the
-                # result is visible, so release this stage's slot before waking
-                # its waiter.
-                with self._condition:
-                    if self._stage_requests.get(stage_index) is pending:
-                        del self._stage_requests[stage_index]
-                    self._condition.notify_all()
-                pending.done.set()
-                with self._condition:
-                    self._transport_threads.discard(threading.current_thread())
-                    self._condition.notify_all()
-
-        transport_thread = threading.Thread(
-            target=run_transport,
-            name=f"image-clarus-provider-{self.stage_names[stage_index]}",
-            daemon=True,
+        continuation = (
+            job.image_id,
+            self.stage_names[stage_index],
+            self.plan.rows[job.image_id][5],
         )
+        key = (continuation, request.request_id)
         with self._condition:
-            self._transport_threads.add(transport_thread)
-        transport_thread.start()
+            previous = self._pending.get(job.image_id)
+            if previous is not None:
+                if not previous.consumed:
+                    raise RuntimeError("retry before prior request was accepted")
+                self._request_ledger.retire(previous)
+                self._pending.pop(job.image_id, None)
+            pending = self._request_ledger.reserve(key, request)
+            if pending is None:
+                if self._closed or (
+                    self.stop is not None and self.stop.signum is not None
+                ):
+                    raise _RequestReservationClosed("request dispatch is closed")
+                raise RuntimeError("request capacity unavailable")
+            pending.provider = transport
+            self._pending[job.image_id] = pending
         return pending
 
     def _await(
@@ -1560,12 +1939,33 @@ class _ConcurrentCoordinator:
         this request has finished, so this stage never has two live requests.
         """
         confirmations = 0
-        while not pending.done.wait(0.01):
+        result = None
+        with self._condition:
+            if pending.thread is None and not pending.done.is_set():
+                # Registration and start are atomic with shutdown's helper
+                # snapshot; start follows the admitted request event.
+                self._request_ledger.launch(pending)
+                if pending.thread is not None and pending.started:
+                    self._transport_threads.add(pending.thread)
+        while result is None:
+            ready = self._request_ledger.poll_ready(self.stage_names[stage_index])
+            if pending in ready:
+                result = self._request_ledger.accept(pending)
+                if result is not None:
+                    break
             with self._condition:
                 if self._closed or self._interrupting():
                     break
                 other = self._dequeue_confirmation_locked(stage_index)
             if other is None:
+                if pending.done.is_set():
+                    # poll_ready can defer a done-but-still-exiting transport.
+                    # Wait on the condition with a timeout rather than the set
+                    # event, whose wait would return immediately and spin.
+                    with self._condition:
+                        self._condition.wait(timeout=0.01)
+                else:
+                    pending.done.wait(0.01)
                 continue
             confirmations += 1
             try:
@@ -1582,13 +1982,13 @@ class _ConcurrentCoordinator:
                 # is a yield to ready work, never a reason to abandon inference.
                 confirmations = 0
                 pending.done.wait(0.01)
-        if pending.result is None:
+        if result is None:
             # Either interrupted or abandoned; report it as interruption so the
             # stage seam records one truthful outcome instead of a false result.
             return ProviderResult(
                 pending.request.request_id, error_category="interrupted"
             )
-        return pending.result
+        return result
 
     def _dequeue_confirmation_locked(self, stage_index: int) -> _ImageJob | None:
         """Return one confirmation-ready job without consuming deferred work.
@@ -1946,8 +2346,10 @@ class _ConcurrentCoordinator:
         # shutdown wait on an image that operation holds.
         drain_deadline = self._drain_deadline()
         drained = False
-        with self._condition:
-            while len(self._finalized) < len(self.plan.rows):
+        while True:
+            with self._condition:
+                if len(self._finalized) >= len(self.plan.rows):
+                    break
                 if self._stopping():
                     # Signal first: it is the cause reported for every image
                     # whose work this interruption owns, queued or active.
@@ -1957,20 +2359,27 @@ class _ConcurrentCoordinator:
                     # is a shutdown of dispatch, recorded so it is never
                     # reported as a clean run.
                     self._close_dispatch("publication_refused")
+                children = ()
                 if self._closed:
                     # Cancel owned inference and settle queued, unstarted work
                     # so the batch can finish instead of running to completion.
                     children = tuple(self._children.values())
-                    for child in children:
-                        child.terminate()
                     self._settle_queued_locked()
-                if (
+                deadline_reached = (
                     self._closed
                     and drain_deadline is not None
                     and monotonic() >= drain_deadline
-                ):
+                )
+                if deadline_reached:
                     break
+            # Child termination includes bounded process and helper-thread
+            # cleanup. Keep it outside the coordinator condition so actors can
+            # publish completion and shutdown state while cleanup runs.
+            for child in children:
+                child.terminate()
+            with self._condition:
                 self._condition.wait(timeout=0.05)
+        with self._condition:
             self._closed = True
             self._condition.notify_all()
         if self._stopping() or self._abort_cause is not None:
@@ -1990,6 +2399,18 @@ class _ConcurrentCoordinator:
         # active work before results or shared services can be released.
         for thread in self._threads:
             thread.join()
+        # Stage actors may have exited with a retained request after an
+        # observer/transport/cleanup failure. Drain the ledger only after they
+        # can no longer mutate it, then recheck ownership instead of trusting a
+        # one-time child snapshot.
+        self._request_ledger.close()
+        try:
+            self._request_ledger.drain()
+        except BaseException:  # noqa: BLE001 - shutdown must report fatal cleanup
+            self._actor_error = True
+        with self._condition:
+            if self._request_ledger.pending:
+                self._actor_error = True
         # An actor may abandon a request while its child is still crossing the
         # spawn/registration boundary. Retain and join the transport threads so
         # their cancellation path has registered, terminated, and reaped any

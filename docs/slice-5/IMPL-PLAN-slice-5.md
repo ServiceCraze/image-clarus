@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-27
 
-**Status:** Phase A complete and ready for review. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`. See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), and [B2 evidence](IMPL-B2-COMPLETED.md). B3–B5 and Phase C remain unstarted; configured request overlap is not yet implemented. Completion does not imply separate review acceptance.
+**Status:** Phase A complete and ready for review. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`; B3 implemented request ownership at `0.4.9` and corrected helper ownership at `0.4.10`. See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), [B2 evidence](IMPL-B2-COMPLETED.md), and [B3 evidence](IMPL-B3-COMPLETED.md). B4–B5 and Phase C remain unstarted; configured request overlap is not yet implemented. Completion does not imply separate review acceptance.
 
 **Goal:** Add configurable concurrent LLM requests per stage while retaining one stage actor, serial stage decisions/publication, and existing batch, artifact, state and CLI behavior.
 
@@ -68,7 +68,7 @@ A1/A2 compare viable local refactoring choices against the existing seams and se
 
 - [x] Step B1 — Add generic per-stage request configuration [CODE]
 - [x] Step B2 — Add suspendable stage driving with synchronous compatibility [CODE]
-- [ ] Step B3 — Implement bounded request ownership and transport lifecycle [CODE]
+- [x] Step B3 — Implement bounded request ownership and transport lifecycle [CODE]
 - [ ] Step B4 — Integrate multi-request stage actors and shutdown [CODE]
 - [ ] Step B5 — Reconcile concurrent accounting and compatibility [CODE]
 - [ ] Phase B complete — configured same-stage concurrency and inherited behavior have focused evidence.
@@ -211,10 +211,10 @@ All steps execute in the order shown, including across phases. Each is estimated
 
 **Acceptance:**
 
-- [ ] Helper-level requests cannot exceed independent configured capacities, including retries; all terminal/failure paths release once and retain required cleanup ownership.
-- [ ] Spawn/registration/cancellation/timeout/protocol races have deterministic tests with no unowned child/helper or provider-thread stage logic.
-- [ ] Existing production one-request callers use the new helper and pass focused regressions; no unsupported end-to-end overlap claim or temporary feature flag is introduced.
-- [ ] `IMPL-B3-COMPLETED.md` is created and linked in Outputs with tests/version, reachability/import audit, file inventory and scope disposition.
+- [x] Helper-level requests cannot exceed independent configured capacities, including retries; all terminal/failure paths release once and retain required cleanup ownership.
+- [x] Spawn/registration/cancellation/timeout/protocol races have deterministic tests with no unowned child/helper or provider-thread stage logic.
+- [x] Existing production one-request callers use the new helper and pass focused regressions; no unsupported end-to-end overlap claim or temporary feature flag is introduced.
+- [x] `IMPL-B3-COMPLETED.md` is created and linked in Outputs with tests/version, reachability/import audit, file inventory and scope disposition.
 
 #### Step B4 — Integrate multi-request stage actors and shutdown [CODE]
 
