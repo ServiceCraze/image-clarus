@@ -54,10 +54,18 @@ Keep the current `drive()` signature unchanged:
 
 ```python
 def drive(
-    stage, work, services, *, start_or_resume=None, call_provider=None,
-    on_provider_request=None, on_provider_result=None,
-    submit_provider=None, await_provider=None,
-    defer_transformation=False, resume=None,
+    stage,
+    work,
+    services,
+    *,
+    start_or_resume=None,
+    call_provider=None,
+    on_provider_request=None,
+    on_provider_result=None,
+    submit_provider=None,
+    await_provider=None,
+    defer_transformation=False,
+    resume=None,
 ): ...
 ```
 
@@ -88,7 +96,11 @@ The following names and signatures are **selected additions**, not existing sour
 ```python
 class StageDriver:
     def __init__(
-        self, stage, work: WorkRequired, services, *,
+        self,
+        stage,
+        work: WorkRequired,
+        services,
+        *,
         start_or_resume=None,
         on_transform_started=None,
         on_provider_request=None,
@@ -100,7 +112,9 @@ class StageDriver:
     def current(self) -> WorkRequired | Request | Publish | Terminal: ...
 
     def advance(
-        self, result: ProviderResult | PublicationResult | None = None, *,
+        self,
+        result: ProviderResult | PublicationResult | None = None,
+        *,
         defer_transformation: bool = False,
     ) -> WorkRequired | Request | Publish | Terminal: ...
 

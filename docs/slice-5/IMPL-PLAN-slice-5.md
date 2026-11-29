@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-27
 
-**Status:** Phase A in progress. A1 is complete and ready for review at `0.4.5`; see the [A1 contract and evidence](IMPL-A1-COMPLETED.md). A2 and all Phase B/C steps are unstarted. Feature implementation has not started; Phase A remains incomplete.
+**Status:** Phase A complete and ready for review. A1 froze the driver/configuration contract at `0.4.5`; A2 freezes lifecycle safety/readiness at `0.4.6`. See the [A1 contract and evidence](IMPL-A1-COMPLETED.md) and [A2 lifecycle and handoff](IMPL-A2-COMPLETED.md). All Phase B/C steps remain unstarted; feature implementation has not started. Completion does not imply separate review acceptance.
 
 **Goal:** Add configurable concurrent LLM requests per stage while retaining one stage actor, serial stage decisions/publication, and existing batch, artifact, state and CLI behavior.
 
@@ -52,7 +52,7 @@ Paths in this table already exist. Unimplemented helper names and new test files
 | Question | Owner | Required artifact before implementation |
 | --- | --- | --- |
 | Nonblocking driver API, saved callbacks/transform state, exact continuation/request keys, generic config validation scope and defaulting | A1 — complete | [A1 record](IMPL-A1-COMPLETED.md) freezes `StageDriver`, `perform_publication()`, synchronous adapter compatibility, common defaults/selected-stage validation, identity/state tables and exact B1/B2 handoffs |
-| Capacity acquire/release, retry arbitration, ready-response fairness, transport cleanup and stop/result/publication races | A2 using A1 | Complete lifecycle/ownership and fault matrices, evidence ownership, exact B2–B5 interfaces and code-ready handoff |
+| Capacity acquire/release, retry arbitration, ready-response fairness, transport cleanup and stop/result/publication races | A2 — complete using A1 | [A2 record](IMPL-A2-COMPLETED.md) freezes request ledger, cleanup-confirmed release, actor lanes, ownership/fault matrices, B2–B5 interfaces and E01–E13 evidence ownership |
 
 A1/A2 compare viable local refactoring choices against the existing seams and select a concrete approach. Do not start a general scheduler/transport investigation. Significant questions above must have outcomes, rationales and acceptance scenarios at Phase A exit. Only a genuinely new product choice needs Product Owner disposition. A2 must not be required to complete an A1 acceptance criterion; it consumes and reconciles A1's already-completed contract.
 
@@ -61,8 +61,8 @@ A1/A2 compare viable local refactoring choices against the existing seams and se
 ### Phase A — Design
 
 - [x] Step A1 — Freeze configuration and resumable actor contracts [DESIGN]
-- [ ] Step A2 — Freeze lifecycle safety and implementation readiness [DESIGN]
-- [ ] Phase A complete — contracts and exact implementation/test handoffs are ready; no significant TBD remains.
+- [x] Step A2 — Freeze lifecycle safety and implementation readiness [DESIGN]
+- [x] Phase A complete — contracts and exact implementation/test handoffs are ready; no significant TBD remains.
 
 ### Phase B — Implementation
 
@@ -132,13 +132,15 @@ All steps execute in the order shown, including across phases. Each is estimated
 
 **Outputs:** [IMPL-A2-COMPLETED.md](IMPL-A2-COMPLETED.md) with capacity/ownership/fault matrices, exact B3–B5 interfaces and test handoffs, dependency/reachability findings and readiness decision; updated plan if required.
 
+**Completed handoff:** The [A2 record](IMPL-A2-COMPLETED.md) freezes `_RequestLedger` in `batch_execution.py`, full continuation/request keys, capacity release only after confirmed child/helper cleanup and transport-thread join, FIFO request/retry arbitration within three bounded actor lanes, separate result/publication admission, retained multi-pending shutdown ownership, once-only event/finalization latches and exact B3–B5 boundaries. B3 integrates the ledger behind the existing one-request production adapters; B4 replaces the nested wait and owns complete shutdown implementation; B5 verifies event/reducer/CLI compatibility. All thirteen evidence rows remain pending runtime verification; Phase A completion is design readiness, not configurable-concurrency proof.
+
 **Acceptance:**
 
-- [ ] All acquire/release, retry, fairness, late-result and identity outcomes have concrete decisions and deterministic scenarios.
-- [ ] Stop/result/publication admission, actor death and spawn/reap/helper races cover multiple pending requests without unsafe publication or lost tokens.
-- [ ] Reporting, state lifetime and dependency-direction contracts agree with A1 and inherited requirements; all implementation steps are code-ready and independently completable in displayed order.
-- [ ] Every S5 requirement and acceptance/evidence row has an implementation and verification owner; no significant TBD or unapproved behavior change remains at Phase A exit.
-- [ ] `IMPL-A2-COMPLETED.md` is created, linked in Outputs, and records the complete design/readiness decision and file/evidence/scope inventory without claiming runtime proof.
+- [x] All acquire/release, retry, fairness, late-result and identity outcomes have concrete decisions and deterministic scenarios.
+- [x] Stop/result/publication admission, actor death and spawn/reap/helper races cover multiple pending requests without unsafe publication or lost tokens.
+- [x] Reporting, state lifetime and dependency-direction contracts agree with A1 and inherited requirements; all implementation steps are code-ready and independently completable in displayed order.
+- [x] Every S5 requirement and acceptance/evidence row has an implementation and verification owner; no significant TBD or unapproved behavior change remains at Phase A exit.
+- [x] `IMPL-A2-COMPLETED.md` is created, linked in Outputs, and records the complete design/readiness decision and file/evidence/scope inventory without claiming runtime proof.
 
 ### Phase B — Implementation
 
@@ -512,9 +514,9 @@ This carries forward the parent's remaining capabilities without assigning new s
 
 **In-scope deferrals:** None.
 
-**Open design items:** A1's configuration/driver decisions are complete in its [record](IMPL-A1-COMPLETED.md). A2's bounded capacity, cleanup, arbitration, failure and accounting questions in §2 remain unstarted and must be resolved before B1. No unresolved product choice is invented by this plan, and completed Slice 4 choices are not reopened.
+**Open design items:** None at Phase A exit. A1's configuration/driver decisions are complete in its [record](IMPL-A1-COMPLETED.md); A2's bounded capacity, cleanup, arbitration, failure, accounting and implementation-readiness decisions are complete in the [A2 record](IMPL-A2-COMPLETED.md). No unresolved product choice is invented, and completed Slice 4 choices are not reopened.
 
-**Remaining execution:** A1 design is complete at `0.4.5`; its record distinguishes disposable contract-probe and existing focused-regression evidence from feature acceptance. A2 and all B/C steps are unstarted. Selected driver/configuration APIs and future test additions are not implemented. Remaining completion records must not be pre-created. Original plan authoring did not change the application version or run feature tests; the later A1 delivery has its own version-attributed checks.
+**Remaining execution:** Phase A design is complete: A1 at `0.4.5`, A2 at `0.4.6`. Their records distinguish disposable contract-model and inherited regression evidence from feature acceptance. All B/C steps remain unstarted; selected APIs and future repository tests are not implemented. Remaining completion records must not be pre-created. Original plan authoring did not change the application version or run feature tests; A1/A2 have their own version-attributed verification. The next implementation step is B1, not part of this A2 delivery.
 
 Any approved exception must name the requirement, exact change, reason, approval reference, owner and carry-forward milestone in this ledger and the relevant completion record. A failed or unavailable mandatory test stays unsatisfied unless explicitly dispositioned; a new issue outside a step's authority is reported, not silently repaired or deferred.
 
