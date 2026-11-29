@@ -1,18 +1,18 @@
 # Step B4 — Integrate multi-request stage actors and shutdown [CODE]
 
-**Status:** Complete and ready for review. Separate review acceptance is not implied.
+**Status:** Complete; review status is Not accepted, pending re-review.
 
 **Scope deviations:** None.
 
-**Implementation version:** `0.4.10`; Linux, Python `3.13` (full-suite runtime supplied by the parent run). The documentation/version closeout advances the package to `0.4.11`; that version-only change does not relabel the implementation test results.
+**Implementation version:** `0.4.10`; Linux, Python `3.13` (full-suite runtime supplied by the parent run). Behavioral race corrections were tested at `0.4.11`. The later lint-only annotations and two supplemental regression cases were not included in the full-suite run. This correction/version closeout advances the package to `0.4.12`; the version-only change does not relabel earlier test results.
 
 **Inputs:** [Slice 5 plan](IMPL-PLAN-slice-5.md), [Slice 5 requirements](REQ-slice-5.md), [A1 driver contract](IMPL-A1-COMPLETED.md), [A2 lifecycle contract](IMPL-A2-COMPLETED.md), [B2 driver record](IMPL-B2-COMPLETED.md), and [B3 ownership record](IMPL-B3-COMPLETED.md).
 
 ## Files Created/Updated/Removed
 
-- Created: `tests/unit/test_slice5_actors.py`, this B4 completion record.
+- Created: `tests/unit/test_slice5_actors.py`, `tests/unit/test_slice5_review_races.py`, this B4 completion record.
 - Updated for B4 implementation/tests: `src/image_clarus/batch_execution.py`, `tests/integration/test_stage_lifetimes.py`, `tests/unit/test_batch_concurrency.py`, `tests/unit/test_slice5_request_lifecycle.py`.
-- Updated for this documentation/version closeout: `docs/slice-5/IMPL-PLAN-slice-5.md`, `docs/slice-5/REQ-slice-5.md`, `pyproject.toml`, `uv.lock`.
+- Updated for this correction/version closeout: this record, `docs/slice-5/IMPL-PLAN-slice-5.md`, `pyproject.toml`, `uv.lock`.
 - Removed: None reported.
 
 ## Implementation and evidence
@@ -21,33 +21,35 @@ The concurrent coordinator now maintains one actor lane per selected stage. Each
 
 The B4 actor tests exercise actual coordinator/driver behavior with deterministic synthetic collaborators: same-stage limits 2 and 3, default-one, serial stage operations, independent stage capacities, non-LLM ignore, ready bypass/confirmation, B-before-A publication, retry slot reuse, request-local `continue`/`stop`/`abort`, fatal actor failure with multiple pending requests, stop-token settlement, protected-write draining, admission exclusions and stale-result rejection. These are actor-level tests, not CLI/installed-distribution proof. The test named `test_handled_stop_signal_settles_multiple_real_pending_requests` sets a synthetic stop token (`signum=15`); it does **not** send an operating-system signal.
 
+Two shutdown races found during review were corrected. First, an actor could observe a nonempty ingress queue outside the condition lock, then lose the close/dequeue race: shutdown drained the queue before the actor dequeued, and the actor treated the resulting empty queue as an unexpected fatal error. Availability checking, dequeue and ownership transfer now happen together under the condition lock; if close wins, shutdown settles the queued job, and if dequeue wins, the actor owns it before shutdown can settle it. Second, the drain loop could treat published finalization results as proof that finalizer resources had exited, allowing `run()` to return and close shared state while a finalizer still ran. Finalizer thread handles are retained through exit and joined before `run()` returns or closes the shared pool. A failed finalizer-thread start is tracked for shutdown fallback; that fallback produces one diagnostic finalization result and closes state.
+
 ### Verification
 
-The full suite was run after the final production changes, at implementation version `0.4.10`, with `uv` available on the PATH for child processes:
+The full suite was run at package version `0.4.11` after the behavioral fixes and before subsequent lint-only annotations and the two supplemental race-test cases. `uv` was available on PATH for child processes:
 
 ```text
 uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider
-2119 passed, 68 skipped in 873.75s
+2121 passed, 68 skipped in 889.22s
 ```
 
-The scoped worker's result did not include an exact command/count, so it is not used. During this closeout, the following scoped regression command was run at package version `0.4.11`:
+After the annotations, the supplemental race regression file was run at package version `0.4.11`:
 
 ```text
-uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider tests/unit/test_slice5_actors.py tests/unit/test_slice5_request_lifecycle.py tests/unit/test_batch_concurrency.py tests/integration/test_stage_lifetimes.py
-102 passed, 1 skipped in 78.96s
+uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider tests/unit/test_slice5_review_races.py
+4 passed in 0.50s
 ```
 
-Skipped tests are not counted as exercised. This closeout did not rerun the full suite.
+These four cases cover ingress close/dequeue, held finalization across drain, and finalizer-thread start failure (including a `BaseException` subclass). That `BaseException` is raised by `Thread.start()` and exercises the start-failure fallback; it is **not** a `BaseException` raised inside the finalization body. No failing/RED result is claimed or reconstructed.
 
-After bumping to `0.4.11`, closeout verification returned:
+After bumping to `0.4.12`, closeout verification returned:
 
-- `uv lock --check`: passed; lock resolves 21 packages.
-- `uv sync --locked --extra dev`: installed `image-clarus==0.4.11` (uv reported hardlink fallback to copy).
-- `uv run --no-sync --locked image-clarus --version`: `image-clarus 0.4.11`.
-- `uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider tests/unit/test_cli.py -k version`: **2 passed, 56 deselected in 0.32s**.
-- `uv run --no-sync --locked --extra dev ruff check .`: passed; `ruff format --check .`: **248 files already formatted**.
-- Documentation checks: B4 plan/completion acceptance rows exactly match (5/5 checked); local links resolve, except future completion links for still-unchecked steps; whitespace and targeted public-infrastructure scan passed. Historical hard-break trailing spaces in the REQ header were preserved.
-- No full-suite result is claimed at `0.4.11`; the full suite evidence above remains attributed to `0.4.10`.
+- `uv lock`: resolved 21 packages; `uv lock --check`: passed.
+- `uv sync --locked --extra dev`: installed `image-clarus==0.4.12`.
+- `uv run --no-sync --locked image-clarus --version`: `image-clarus 0.4.12`.
+- `uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider tests/unit/test_slice5_review_races.py`: **4 passed in 0.50s**.
+- `uv run --no-sync --locked --extra dev ruff check .`: all checks passed; `ruff format --check .`: **249 files already formatted**.
+- The full-suite result above is attributed only to `0.4.11`; no full-suite result is claimed at `0.4.12`.
+- Review remains Not accepted pending re-review; the checked completion/acceptance status is preserved and does not claim reviewer acceptance.
 
 ## Reachability and compatibility disposition
 

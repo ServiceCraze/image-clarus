@@ -1514,6 +1514,7 @@ class _ConcurrentCoordinator:
         self._finalized: dict[int, ImageExecutionResult] = {}
         self._finalizing: set[int] = set()
         self._finalizer_threads: set[threading.Thread] = set()
+        self._finalization_fallback: set[int] = set()
         self._jobs: dict[int, _ImageJob] = {}
         self._children: dict[int, ChildProvider] = {}
 
@@ -1929,8 +1930,9 @@ class _ConcurrentCoordinator:
                 lane.lane_cursor = (which + 1) % 3
                 return True
             if which == 2:
-                has_fresh = bool(self._queues[name]) and not self._closed
                 has_deferred = bool(lane.deferred_work)
+                with self._condition:
+                    has_fresh = bool(self._queues[name]) and not self._closed
                 take_deferred = has_deferred and (
                     not has_fresh or lane.ingress_turn % 2 == 1
                 )
@@ -1950,25 +1952,26 @@ class _ConcurrentCoordinator:
                     self._actor_step(stage_index, key, driver.advance())
                     lane.lane_cursor = (which + 1) % 3
                     return True
-                if has_fresh:
+                with self._condition:
+                    # Closure and dequeue share this critical section. If close
+                    # wins, it settles this job; if dequeue wins, ownership is
+                    # transferred to this actor before close can settle queues.
+                    image_id = None
+                    if not self._closed and self._queues[name]:
+                        candidate = self._queues[name].popleft()
+                        self._queued.discard(candidate)
+                        if candidate not in self._finalized:
+                            self._owners[candidate] = stage_index
+                            self._active.add(candidate)
+                            image_id = candidate
+                if image_id is not None:
                     lane.ingress_turn += 1
-                    with self._condition:
-                        image_id = self._queues[name].popleft()
-                        self._queued.discard(image_id)
-                        if image_id not in self._finalized:
-                            self._owners[image_id] = stage_index
-                            self._active.add(image_id)
-                        else:
-                            image_id = None
-                    if image_id is not None:
-                        if self._interrupting():
-                            self._finish_if_interrupted(
-                                self._jobs[image_id], stage_index
-                            )
-                        else:
-                            self._actor_ingress(stage_index, image_id)
-                        lane.lane_cursor = (which + 1) % 3
-                        return True
+                    if self._interrupting():
+                        self._finish_if_interrupted(self._jobs[image_id], stage_index)
+                    else:
+                        self._actor_ingress(stage_index, image_id)
+                    lane.lane_cursor = (which + 1) % 3
+                    return True
                 if has_deferred:
                     key = lane.deferred_work[0]
                     driver = lane.drivers.get(key)
@@ -2327,13 +2330,79 @@ class _ConcurrentCoordinator:
             return
         self._finalizing.add(image_id)
         thread = threading.Thread(
-            target=self._finalize_claimed,
+            target=self._finalizer_entry,
             args=(job,),
             name=f"image-clarus-finalize-{image_id}",
             daemon=True,
         )
         self._finalizer_threads.add(thread)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:  # noqa: BLE001 - retain ownership for shutdown fallback
+            self._finalizer_threads.discard(thread)
+            self._finalizing.discard(image_id)
+            self._finalization_fallback.add(image_id)
+            self._actor_error = True
+            self._close_dispatch("internal_error")
+
+    def _finalizer_entry(self, job: _ImageJob) -> None:
+        try:
+            self._finalize_claimed(job)
+        except BaseException:  # noqa: BLE001 - finalizer failure is diagnostic-only
+            self._actor_error = True
+            image_id = job.image_id
+            row = self.plan.rows[image_id]
+            with self._condition:
+                services = self._services.pop(image_id, None)
+            if services is not None and getattr(services, "state", None) is not None:
+                try:
+                    services.state.close()
+                except BaseException:  # noqa: BLE001, S110 - cleanup is best-effort after fatal finalizer fault
+                    pass
+            order = {name: index for index, name in enumerate(self.stage_names)}
+            seen: dict[str, StageOutcome] = {}
+            for outcome in job.outcomes:
+                current = seen.get(outcome.stage)
+                if current is None or current.disposition == "not_attempted":
+                    seen[outcome.stage] = outcome
+            outcomes = tuple(
+                seen[name] for name in sorted(seen, key=lambda name: order[name])
+            )
+            results = tuple(
+                outcome.result
+                for outcome in outcomes
+                if outcome.result is not None and outcome.disposition != "not_attempted"
+            )
+            result = ImageExecutionResult(
+                Path(row[0]),
+                row[4],
+                outcomes,
+                PipelineResult(
+                    Path(row[0]), results, self.stop.signum if self.stop else None
+                ),
+                "diagnostic",
+                ("finalization",),
+            )
+            try:
+                self.emitter.emit(
+                    "state_diagnostic",
+                    image_id=image_id,
+                    error_category="finalization",
+                    reason_code="finalization",
+                )
+                self.emitter.emit(
+                    "image_finalized", image_id=image_id, state_outcome="diagnostic"
+                )
+            except BaseException:  # noqa: BLE001 - diagnostic emission must not strand finalized ownership
+                self._actor_error = True
+            finally:
+                with self._condition:
+                    self._finalized[image_id] = result
+                    self._finalizing.discard(image_id)
+                    self._owners.pop(image_id, None)
+                    self._active.discard(image_id)
+                    self._queued.discard(image_id)
+                    self._condition.notify_all()
 
     def _finalize_claimed(self, job: _ImageJob) -> None:
         image_id = job.image_id
@@ -2391,8 +2460,19 @@ class _ConcurrentCoordinator:
             if services is not None and getattr(services, "state", None) is not None:
                 try:
                     services.state.close()
-                except Exception:  # noqa: BLE001 - close state once despite optional failure
+                except Exception:  # noqa: BLE001 - close failure is diagnostic-only
                     state_outcome = "diagnostic"
+                    if "finalization" not in diagnostics:
+                        diagnostics += ("finalization",)
+                        try:
+                            self.emitter.emit(
+                                "state_diagnostic",
+                                image_id=image_id,
+                                error_category="finalization",
+                                reason_code="finalization",
+                            )
+                        except BaseException:  # noqa: BLE001 - diagnostics cannot block ownership cleanup
+                            self._actor_error = True
         result = ImageExecutionResult(
             image_path,
             row[4],
@@ -2415,7 +2495,6 @@ class _ConcurrentCoordinator:
                 self._active.discard(image_id)
                 self._queued.discard(image_id)
                 self._condition.notify_all()
-                self._finalizer_threads.discard(threading.current_thread())
 
     # -- run and shutdown --------------------------------------------------
 
@@ -2442,6 +2521,10 @@ class _ConcurrentCoordinator:
         while True:
             with self._condition:
                 if len(self._finalized) >= len(self.plan.rows):
+                    break
+                if self._finalization_fallback and not any(
+                    thread.is_alive() for thread in self._threads
+                ):
                     break
                 if self._stopping():
                     # Signal first: it is the cause reported for every image
@@ -2515,6 +2598,27 @@ class _ConcurrentCoordinator:
                 break
             for thread in transport_threads:
                 thread.join()
+        with self._condition:
+            fallback_ids = tuple(self._finalization_fallback)
+            self._finalization_fallback.clear()
+        for image_id in fallback_ids:
+            job = self._jobs.get(image_id)
+            if job is not None:
+                self._finalizer_entry(job)
+        # A finalizer publishes the result before returning. Keep every thread
+        # handle until it has actually exited; result publication alone is not
+        # resource-release evidence.
+        while True:
+            with self._condition:
+                finalizers = tuple(self._finalizer_threads)
+            if not finalizers:
+                break
+            for thread in finalizers:
+                thread.join()
+            with self._condition:
+                self._finalizer_threads.difference_update(
+                    thread for thread in finalizers if not thread.is_alive()
+                )
         with self._condition:
             # Only now may anything still unfinished be settled: actors have
             # returned, so nothing active remains that could still report.
