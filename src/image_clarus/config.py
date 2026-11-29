@@ -55,6 +55,7 @@ EFFORTS = {
 ALIAS = re.compile(r"^[A-Za-z0-9_-]+$")
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MACRO_NAME = re.compile(r"(?:config|state)(?:\.[A-Za-z_][A-Za-z0-9_-]*)+")
+COMMON_STAGE_DEFAULTS = {"max_concurrent_requests": 1}
 DEFAULTS = {
     "selection": {
         "max_depth": None,
@@ -104,6 +105,9 @@ DEFAULTS = {
     },
     "logging": {"level": "WARNING"},
 }
+for _stage_defaults in DEFAULTS["stages"].values():
+    _stage_defaults.update(deepcopy(COMMON_STAGE_DEFAULTS))
+
 PROVIDER_FIELDS = {
     "base_url",
     "api_key",
@@ -142,6 +146,13 @@ def _valid_tag_path(value):
     return isinstance(value, str) and all(
         _valid_tag_segment(part) for part in value.split("/")
     )
+
+
+def _validate_max_concurrent_requests(value, stage_name):
+    if type(value) is not int or value <= 0:
+        raise ConfigurationError(
+            f"stages.{stage_name}.max_concurrent_requests: expected a positive integer; set a positive integer"
+        )
 
 
 def _validate_xmp_value(key, value):
@@ -484,6 +495,9 @@ def _validate_shape(data, stages):
             continue
         _mapping(values, DEFAULTS["stages"][stage], f"stages.{stage}")
         for key, value in values.items():
+            if key == "max_concurrent_requests":
+                _validate_max_concurrent_requests(value, stage)
+                continue
             if stage == "xmp":
                 _validate_xmp_value(key, value)
                 continue
