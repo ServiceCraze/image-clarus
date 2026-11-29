@@ -68,6 +68,158 @@ def mark_transform_started(services: Any) -> None:
         callback()
 
 
+class StageDriver:
+    """Caller-driven stage continuation, suspended at protocol boundaries."""
+
+    _ABSENT = object()
+
+    def __init__(
+        self,
+        stage,
+        work: WorkRequired,
+        services,
+        *,
+        start_or_resume=None,
+        on_transform_started=None,
+        on_provider_request=None,
+        on_provider_result=None,
+        resume=None,
+    ):
+        if not isinstance(work, WorkRequired):
+            raise TypeError("invalid stage work")
+        self._stage = stage
+        self._services = services
+        self._advance_stage = (
+            stage.start_or_resume if start_or_resume is None else start_or_resume
+        )
+        self._on_provider_request = on_provider_request
+        self._on_provider_result = on_provider_result
+        if on_transform_started is None:
+            on_transform_started = getattr(services, "on_transform_started", None)
+        self._transform_callback = on_transform_started
+        self._transform_started = False
+        self._request_started = False
+        self._consumed = False
+        self._current = work if resume is None else resume
+        if not isinstance(self._current, (WorkRequired, Request, Publish, Terminal)):
+            raise TypeError("invalid stage continuation")
+
+    @property
+    def current(self) -> WorkRequired | Request | Publish | Terminal:
+        return self._current
+
+    def _invoke_stage(self, context, result):
+        services = self._services
+        try:
+            previous = getattr(services, "on_transform_started", self._ABSENT)
+        except AttributeError:
+            previous = self._ABSENT
+
+        def notify_transform() -> None:
+            if self._transform_started:
+                return
+            self._transform_started = True
+            if self._transform_callback is not None:
+                if not callable(self._transform_callback):
+                    raise TypeError("invalid transformation callback")
+                self._transform_callback()
+
+        try:
+            services.on_transform_started = notify_transform
+            return self._advance_stage(context, result)
+        except BaseException:
+            self._consumed = True
+            raise
+        finally:
+            if previous is self._ABSENT:
+                try:
+                    delattr(services, "on_transform_started")
+                except AttributeError:
+                    pass
+            else:
+                services.on_transform_started = previous
+
+    def request_started(self, request: Request) -> None:
+        if self._consumed or not isinstance(self._current, Request):
+            raise ValueError("no current provider request")
+        if request is not self._current:
+            raise ValueError("provider request identity mismatch")
+        if self._request_started:
+            raise ValueError("provider request already started")
+        self._request_started = True
+        if self._on_provider_request is not None:
+            try:
+                self._on_provider_request(request)
+            except BaseException:
+                self._consumed = True
+                raise
+
+    def advance(
+        self,
+        result: ProviderResult | PublicationResult | None = None,
+        *,
+        defer_transformation: bool = False,
+    ) -> WorkRequired | Request | Publish | Terminal:
+        if self._consumed or isinstance(self._current, Terminal):
+            raise ValueError("stage continuation already consumed")
+        current = self._current
+        if isinstance(current, WorkRequired):
+            if result is not None:
+                raise TypeError("work does not accept a result")
+            if defer_transformation:
+                return current
+            following = self._invoke_stage(current.context, None)
+        elif isinstance(current, Request):
+            if result is None:
+                return current
+            if not isinstance(result, ProviderResult):
+                raise TypeError("invalid provider result")
+            if not self._request_started:
+                raise ValueError("provider request has not started")
+            if result.request_id != current.request_id:
+                raise ValueError("provider result identity mismatch")
+            if self._on_provider_result is not None:
+                try:
+                    self._on_provider_result(current, result)
+                except BaseException:
+                    self._consumed = True
+                    raise
+            self._request_started = False
+            following = self._invoke_stage(current.continuation, result)
+        elif isinstance(current, Publish):
+            if result is None:
+                return current
+            if not isinstance(result, PublicationResult):
+                raise TypeError("invalid publication result")
+            if result.publication_id != current.publication_id:
+                raise ValueError("publication result identity mismatch")
+            following = self._invoke_stage(current.continuation, result)
+        else:
+            raise TypeError("invalid stage continuation")
+
+        if not isinstance(following, (WorkRequired, Request, Publish, Terminal)):
+            self._consumed = True
+            raise TypeError("invalid stage continuation")
+        self._current = following
+        if isinstance(following, Request):
+            self._request_started = False
+        return following
+
+
+def perform_publication(step: Publish, services) -> PublicationResult:
+    """Perform the existing artifact write and return its acknowledgement."""
+    try:
+        services.artifacts.write(
+            step.continuation.output,
+            step.validated_bytes,
+            step.validator,
+            validation_category=step.continuation.validation_category,
+        )
+    except ArtifactError as error:
+        return PublicationResult(step.publication_id, error)
+    return PublicationResult(step.publication_id)
+
+
 def drive(
     stage,
     work,
@@ -82,30 +234,34 @@ def drive(
     defer_transformation: bool = False,
     resume: Any = None,
 ):
-    """Drive exactly the same stage continuation using the local adapters.
+    """Drive one stage synchronously through the shared continuation driver.
 
-    When `submit_provider` and `await_provider` are supplied, the provider call
-    is issued as an outstanding request and only joined through
-    `await_provider`. That lets the owning stage actor keep servicing other
-    images between submission and join (A2 §4) without moving any stage decision
-    out of the stage.
-
-    With `defer_transformation`, a `WorkRequired` step is returned untouched
-    instead of being executed. The caller keeps the continuation and runs it
-    when that stage has inference capacity, so a confirmation turn can never
-    start a transformation or a provider request.
+    A complete submit/await pair takes precedence over ``call_provider``;
+    partial pairs retain the historical fallback. Transformation deferral
+    remains a post-inspection boundary in this adapter.
     """
-    advance = start_or_resume or stage.start_or_resume
-    # A deferred continuation resumes exactly where it left off: no re-run of
-    # the stage's inspection, which could disagree with the earlier decision.
-    step = resume if resume is not None else advance(work.context, None)
+    driver = StageDriver(
+        stage,
+        work,
+        services,
+        start_or_resume=start_or_resume,
+        on_provider_request=on_provider_request,
+        on_provider_result=on_provider_result,
+        resume=resume,
+    )
+    if resume is None:
+        # The synchronous adapter's initial stage inspection/decision is not
+        # itself the deferred transformation turn; preserve its historical seam.
+        step = driver.advance()
+    else:
+        step = driver.current
+
     while not isinstance(step, Terminal):
         if defer_transformation and isinstance(step, WorkRequired):
             return step
         if isinstance(step, Request):
+            driver.request_started(step)
             payload = step.private_payload
-            if on_provider_request is not None:
-                on_provider_request(step)
             if submit_provider is not None and await_provider is not None:
                 pending = submit_provider(step)
                 result = await_provider(pending)
@@ -116,21 +272,10 @@ def drive(
                     payload["provider"], payload["model"]
                 )
                 result = _provider_outcome(client, step)
-            if on_provider_result is not None:
-                on_provider_result(step, result)
-            step = advance(step.continuation, result)
+            step = driver.advance(result)
         elif isinstance(step, Publish):
-            try:
-                services.artifacts.write(
-                    step.continuation.output,
-                    step.validated_bytes,
-                    step.validator,
-                    validation_category=step.continuation.validation_category,
-                )
-                result = PublicationResult(step.publication_id)
-            except ArtifactError as error:
-                result = PublicationResult(step.publication_id, error)
-            step = advance(step.continuation, result)
+            step = driver.advance(perform_publication(step, services))
         else:
             raise TypeError("invalid stage continuation")
+    driver._consumed = True
     return step.result

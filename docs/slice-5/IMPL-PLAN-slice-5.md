@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-27
 
-**Status:** Phase A complete and ready for review. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`. See the [A1 contract and evidence](IMPL-A1-COMPLETED.md), [A2 lifecycle and handoff](IMPL-A2-COMPLETED.md), and [B1 implementation evidence](IMPL-B1-COMPLETED.md). B2–B5 and Phase C remain unstarted; configured request overlap is not yet implemented. Completion does not imply separate review acceptance.
+**Status:** Phase A complete and ready for review. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`. See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), and [B2 evidence](IMPL-B2-COMPLETED.md). B3–B5 and Phase C remain unstarted; configured request overlap is not yet implemented. Completion does not imply separate review acceptance.
 
 **Goal:** Add configurable concurrent LLM requests per stage while retaining one stage actor, serial stage decisions/publication, and existing batch, artifact, state and CLI behavior.
 
@@ -67,7 +67,7 @@ A1/A2 compare viable local refactoring choices against the existing seams and se
 ### Phase B — Implementation
 
 - [x] Step B1 — Add generic per-stage request configuration [CODE]
-- [ ] Step B2 — Add suspendable stage driving with synchronous compatibility [CODE]
+- [x] Step B2 — Add suspendable stage driving with synchronous compatibility [CODE]
 - [ ] Step B3 — Implement bounded request ownership and transport lifecycle [CODE]
 - [ ] Step B4 — Integrate multi-request stage actors and shutdown [CODE]
 - [ ] Step B5 — Reconcile concurrent accounting and compatibility [CODE]
@@ -187,10 +187,10 @@ All steps execute in the order shown, including across phases. Each is estimated
 
 **Acceptance:**
 
-- [ ] The common driver can suspend and resume independent image contexts without cross-wiring requests, snapshots, callbacks or publication acknowledgements.
-- [ ] Retries, skip/recovery/create-only/regeneration and synchronous stage/pipeline contracts pass focused tests without a second stage-policy implementation.
-- [ ] Production callers use the shared implementation; reference/orphan and import-boundary audits have explicit findings/disposition.
-- [ ] `IMPL-B2-COMPLETED.md` is created and linked in Outputs with actual tests/version, file inventory, limits and scope disposition.
+- [x] The common driver can suspend and resume independent image contexts without cross-wiring requests, snapshots, callbacks or publication acknowledgements.
+- [x] Retries, skip/recovery/create-only/regeneration and synchronous stage/pipeline contracts pass focused tests without a second stage-policy implementation.
+- [x] Production callers use the shared implementation; reference/orphan and import-boundary audits have explicit findings/disposition.
+- [x] `IMPL-B2-COMPLETED.md` is created and linked in Outputs with actual tests/version, file inventory, limits and scope disposition.
 
 #### Step B3 — Implement bounded request ownership and transport lifecycle [CODE]
 

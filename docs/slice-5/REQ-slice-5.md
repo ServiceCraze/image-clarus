@@ -9,7 +9,7 @@
 **Previous slice:** [`../slice-4/REQ-slice-4.md`](../slice-4/REQ-slice-4.md)  
 **Previous implementation:** [`../slice-4/IMPL-PLAN-slice-4.md`](../slice-4/IMPL-PLAN-slice-4.md)
 
-**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A design complete and ready for review; [B1 configuration implementation](IMPL-B1-COMPLETED.md) complete and ready for review. Configured request overlap is not yet implemented.
+**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A design, [B1 configuration](IMPL-B1-COMPLETED.md), and [B2 shared driver](IMPL-B2-COMPLETED.md) complete and ready for review. Configured request overlap is not yet implemented.
 
 ## 1. Purpose and authority
 
