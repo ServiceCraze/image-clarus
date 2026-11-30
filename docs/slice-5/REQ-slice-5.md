@@ -9,7 +9,7 @@
 **Previous slice:** [`../slice-4/REQ-slice-4.md`](../slice-4/REQ-slice-4.md)  
 **Previous implementation:** [`../slice-4/IMPL-PLAN-slice-4.md`](../slice-4/IMPL-PLAN-slice-4.md)
 
-**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A and Phase B implementation steps B1–B5 are complete; Phase C real CLI/provider/process verification and final closeout remain open. B4 was accepted following Patch 013; B5's code correction was verified, with documentation corrections pending re-review. This is not full Slice 5 completion or review acceptance.
+**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A and Phase B implementation steps B1–B5 are complete; Phase C step C1 real CLI/provider-boundary verification is complete ([C1 evidence](IMPL-C1-COMPLETED.md)); C2–C5 remain open. B5 reviewer acceptance followed Patch 017. Patch 016's Not accepted finding is preserved as historical; Patch 017 is the accepted follow-up. C1 acceptance is not asserted. This is not full Slice 5 completion.
 
 ## 1. Purpose and authority
 

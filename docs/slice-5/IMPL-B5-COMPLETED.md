@@ -1,6 +1,6 @@
 # Step B5 — Reconcile concurrent accounting and compatibility [CODE]
 
-**Status:** Complete; the code correction was verified in review, but Patch 016 was Not accepted pending documentation reconciliation and re-review. Completion remains checked and is separate from reviewer acceptance.
+**Status:** Complete; reviewer acceptance followed Patch 017. Patch 016 was Not accepted, a historical finding superseded by the accepted Patch 017 follow-up.
 
 **Scope deviations:** None.
 
@@ -66,7 +66,7 @@ After the version-only bump, `uv lock --check` resolved 21 packages with no lock
 - The reducer/event evidence uses synthetic facts and the in-process CLI harness. It does not prove actual CLI-to-provider request barriers or installed-artifact behavior; those remain assigned to C1/C4.
 - These tests do not deliver operating-system SIGINT/SIGTERM to the multi-request CLI. Broader real-process signal, failure and resume evidence remains assigned to C2.
 - Windows runtime, live providers and private images were not used or verified.
-- B5 review is Not accepted pending re-review of the documentation corrections; its code correction was verified in review. B4 review was accepted following Patch 013.
+- Reviewer acceptance for B5 followed Patch 017; Patch 016's Not accepted finding is retained as historical. C1 acceptance is not asserted. B4 acceptance following Patch 013 is historical.
 - Phase B is complete; Phase C and full Slice 5 acceptance are not complete.
 
 ## Acceptance
