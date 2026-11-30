@@ -31,6 +31,7 @@
 ### Fairness and early forwarding (plan E06)
 
 - `test_continuously_eligible_lanes_are_serviced_within_three_turns` exercises the production actor's lane selector for 90 performed turns using controlled ledger and driver collaborators, continually replenishing response, request, fresh ingress and deferred work. It checks the three-turn bound for the three actor lanes and fresh/deferred alternation. This is deterministic arbitration evidence, not a claim of sustained real HTTP traffic or a wall-clock bound. `test_capacity_and_dispatch_closure_make_lanes_ineligible` checks capacity and closed-dispatch eligibility at the same controlled boundary.
+- The `0.4.16` correction checks every continuously eligible lane's age after every performed turn, including before its first service and after its last, and checks fresh/deferred alternation across the entire ingress sequence. The earlier assertion checked a lane only when served and inspected only the first 12 ingress turns.
 - `test_bypass_confirmation_reaches_downstream_while_same_stage_requests_held` holds two real loopback description requests at the configured limit and observes persisted-description confirmation reach the JSON provider before releasing either. `test_ready_response_and_queued_request_progress_amid_bypass_confirmations` observes a released description response published and another eligible request reach the provider while other description and JSON requests remain held. The latter dispatch occurs after a description slot is freed, not while that stage remains full.
 - Both real-CLI scenarios verify request identities, artifacts, source bytes and summaries. Explicit child-side instrumentation records ingress (including inspection/confirmation) and step entry/exit for both stages and checks for concurrent cross-stage activity on the same image. The observations are limited to these controlled scenarios; no live provider or universal scheduling proof is claimed.
 
@@ -76,6 +77,15 @@ At `0.4.15`, a full run including the initial fairness CLI tests reported `2226 
 uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider
 2228 passed in 952.06s
 ```
+
+At `0.4.16`, the corrected focused arbitration and CLI fairness files reported `4 passed in 12.89s`; Ruff lint passed, the format check reported 258 files already formatted, and the CLI reported `image-clarus 0.4.16`. The fresh full suite, with ExifTool available, reported `2228 passed in 1015.32s` with no skips:
+
+```text
+uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider
+2228 passed in 1015.32s
+```
+
+Disposable-copy mutation probes confirmed that the corrected test fails when a request lane is never served, when it is served once and then starved, and when ingress alternation breaks after the first 12 ingress turns. An initial probe accidentally imported the unmodified package and passed; it was discarded, and the isolated package-copy probes produced the expected failures. No production change was made.
 
 ## Boundaries and remaining evidence
 

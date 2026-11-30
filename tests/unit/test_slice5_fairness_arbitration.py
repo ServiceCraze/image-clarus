@@ -106,7 +106,8 @@ def test_continuously_eligible_lanes_are_serviced_within_three_turns(monkeypatch
     )
     turn_count = 90
     turns = []
-    last_seen = {}
+    # All three lanes are eligible from before the first performed turn.
+    last_seen = dict.fromkeys(("response", "request", "ingress"), -1)
     for turn in range(turn_count):
         response_id = ("response", turn)
         pending_key = (response_key, response_id)
@@ -129,13 +130,16 @@ def test_continuously_eligible_lanes_are_serviced_within_three_turns(monkeypatch
         turns.append(performed)
         assert performed in {"response", "request", "fresh", "deferred"}
         lane_turn = "ingress" if performed in {"fresh", "deferred"} else performed
-        last_seen.setdefault(lane_turn, turn)
-        assert turn - last_seen[lane_turn] <= 3, (performed, turns)
         last_seen[lane_turn] = turn
+        for eligible, last_turn in last_seen.items():
+            assert turn - last_turn < 3, (eligible, turn, turns)
 
     assert set(turns) == {"response", "request", "fresh", "deferred"}
     ingress = [turn for turn in turns if turn in {"fresh", "deferred"}]
-    assert ingress[:12] == ["fresh", "deferred"] * 6
+    assert all(
+        source == ("fresh" if index % 2 == 0 else "deferred")
+        for index, source in enumerate(ingress)
+    )
     assert len(turns) == turn_count
 
 
