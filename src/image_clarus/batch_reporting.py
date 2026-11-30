@@ -62,10 +62,10 @@ class BatchReporter:
         self.retries = 0
         self.llm_images: set[int] = set()
         self.corrective_images: set[int] = set()
-        self._request_starts: dict[str, ExecutionEvent] = {}
-        self._request_results: dict[str, ExecutionEvent] = {}
-        self._evaluated_pairs: set[tuple[int, str, int]] = set()
-        self._transformed_pairs: set[tuple[int, str, int]] = set()
+        self._request_starts: dict[tuple, ExecutionEvent] = {}
+        self._request_results: dict[tuple, ExecutionEvent] = {}
+        self._evaluated_pairs: dict[tuple[int, str, int], ExecutionEvent] = {}
+        self._transformed_pairs: dict[tuple[int, str, int], ExecutionEvent] = {}
         self._terminal_events: dict[tuple[int, str], ExecutionEvent] = {}
         self._accounting_error = False
 
@@ -131,32 +131,112 @@ class BatchReporter:
         )
 
     def consume(self, event: ExecutionEvent) -> None:
+        """Consume a fact without allowing malformed metadata to escape."""
+        try:
+            self._consume(event)
+        except Exception:  # noqa: BLE001 - boundary must fail closed on malformed facts
+            # Event objects cross a worker boundary. Unhashable or otherwise
+            # malformed fields are accounting failures, never user diagnostics.
+            self._accounting_error = True
+
+    def _consume(self, event: ExecutionEvent) -> None:
         if event.kind == "state_diagnostic":
             return
-        if event.image_id is None or event.stage is None or event.generation is None:
+        event_kinds = {
+            "stage_evaluated",
+            "transform_started",
+            "provider_request_started",
+            "provider_request_result",
+            "stage_terminal",
+        }
+        if event.kind not in event_kinds:
+            return
+        if (
+            type(event.image_id) is not int
+            or not 0 <= event.image_id < len(self.plan.rows)
+            or event.stage not in {stage.name for stage in self.plan.stages}
+            or type(event.generation) is not int
+        ):
+            self._accounting_error = True
+            return
+        row = self.plan.rows[event.image_id]
+        if event.generation != row[5] or event.admission is not row[4]:
+            self._accounting_error = True
             return
         key = (event.image_id, event.stage, event.generation)
-        if event.kind == "stage_evaluated" and key not in self._evaluated_pairs:
-            self._evaluated_pairs.add(key)
-            self.evaluated[event.stage] += 1
-        elif event.kind == "transform_started" and key not in self._transformed_pairs:
-            self._transformed_pairs.add(key)
-            self.transformed[event.stage] += 1
-        elif event.kind == "provider_request_started":
-            if not self._record_request(self._request_starts, event):
+        if event.kind in {"stage_evaluated", "transform_started"}:
+            collection = (
+                self._evaluated_pairs
+                if event.kind == "stage_evaluated"
+                else self._transformed_pairs
+            )
+            previous = collection.get(key)
+            if previous is not None:
+                if self._event_payload(previous) != self._event_payload(event):
+                    self._accounting_error = True
                 return
-            self.requests += 1
-            self.retries += bool(event.is_validation_retry)
-            self.llm_images.add(event.image_id)
-            if self.plan.rows[event.image_id][4] is Admission.NO_LLM_WORK:
-                self.corrective_images.add(event.image_id)
-        elif event.kind == "provider_request_result":
-            self._record_request(self._request_results, event)
+            collection[key] = event
+            if event.kind == "stage_evaluated":
+                self.evaluated[event.stage] += 1
+            else:
+                self.transformed[event.stage] += 1
+        elif event.kind in {"provider_request_started", "provider_request_result"}:
+            if (
+                not isinstance(event.request_id, str)
+                or not event.request_id
+                or type(event.attempt_number) is not int
+                or event.attempt_number < 0
+                or type(event.is_validation_retry) is not bool
+                or event.is_validation_retry != (event.attempt_number > 0)
+            ):
+                self._accounting_error = True
+                return
+            if event.kind == "provider_request_result" and (
+                event.disposition not in {"completed", "failed"}
+                or (event.disposition == "failed") != (event.error_category is not None)
+            ):
+                self._accounting_error = True
+                return
+            collection = (
+                self._request_starts
+                if event.kind == "provider_request_started"
+                else self._request_results
+            )
+            request_key = self._request_key(event)
+            previous = collection.get(request_key)
+            if previous is not None:
+                if self._event_payload(previous) != self._event_payload(event):
+                    self._accounting_error = True
+                return
+            collection[request_key] = event
+            if event.kind == "provider_request_started":
+                self.requests += 1
+                self.retries += bool(event.is_validation_retry)
+                self.llm_images.add(event.image_id)
+                if row[4] is Admission.NO_LLM_WORK:
+                    self.corrective_images.add(event.image_id)
         elif event.kind == "stage_terminal":
             terminal_key = (event.image_id, event.stage)
             if terminal_key in self._terminal_events:
+                if self._event_payload(
+                    self._terminal_events[terminal_key]
+                ) != self._event_payload(event):
+                    self._accounting_error = True
+                return
+            if event.disposition not in {
+                "completed",
+                "skipped",
+                "failed",
+                "interrupted",
+                "not_attempted",
+            }:
                 self._accounting_error = True
                 return
+            if event.disposition == "failed":
+                if not isinstance(event.error_category, str):
+                    self._accounting_error = True
+            elif event.error_category is not None:
+                self._accounting_error = True
             self._terminal_events[terminal_key] = event
             self.outcomes[event.stage][event.disposition] += 1
             if event.disposition == "skipped" and event.reason_code:
@@ -245,23 +325,39 @@ class BatchReporter:
     def reconcile(
         self, result: BatchExecutionResult, accounted: int | None = None
     ) -> bool:
+        """Check final outcomes; malformed metadata is a sanitized mismatch."""
+        try:
+            return self._reconcile(result, accounted)
+        except Exception:  # noqa: BLE001 - reconciliation must fail closed
+            self._accounting_error = True
+            return False
+
+    def _reconcile(
+        self, result: BatchExecutionResult, accounted: int | None = None
+    ) -> bool:
         """Check final executor outcomes without changing compatibility output."""
         expected_pairs = {
             (image_id, stage.name)
             for image_id in range(len(self.plan.rows))
             for stage in self.plan.stages
         }
-        result_pairs = {
-            (image_id, outcome.stage): outcome
-            for image_id, image in enumerate(result.images)
-            for outcome in image.stages
-        }
+        result_pairs: dict[tuple[int, str], StageOutcome] = {}
+        result_count = 0
+        for image_id, image in enumerate(result.images):
+            for outcome in image.stages:
+                result_count += 1
+                pair = (image_id, outcome.stage)
+                if pair in result_pairs:
+                    self._accounting_error = True
+                else:
+                    result_pairs[pair] = outcome
         result_matches_events = all(
             self._terminal_matches_outcome(pair, outcome)
             for pair, outcome in result_pairs.items()
         )
         return (
             len(result.images) == len(self.plan.rows)
+            and result_count == len(result_pairs)
             and set(result_pairs) == expected_pairs
             and set(self._terminal_events) == expected_pairs
             and (accounted if accounted is not None else len(self._terminal_events))
@@ -279,20 +375,30 @@ class BatchReporter:
         if self.emit_error is not None:
             self.emit_error(value)
 
-    def _record_request(
-        self, collection: dict[str, ExecutionEvent], event: ExecutionEvent
-    ) -> bool:
-        if event.request_id is None or event.request_id in collection:
-            self._accounting_error = True
-            return False
-        collection[event.request_id] = event
-        return True
+    @staticmethod
+    def _event_payload(event: ExecutionEvent) -> tuple:
+        """Compare immutable event facts without transport ordering metadata."""
+        return tuple(
+            getattr(event, name)
+            for name in ExecutionEvent.__dataclass_fields__
+            if name not in {"sequence", "monotonic_ns"}
+        )
+
+    @staticmethod
+    def _request_key(event: ExecutionEvent) -> tuple:
+        return (
+            event.invocation_id,
+            event.image_id,
+            event.stage,
+            event.generation,
+            event.request_id,
+        )
 
     def _request_identities_match(self) -> bool:
         return self._request_starts.keys() == self._request_results.keys() and all(
-            self._request_identity(self._request_starts[request_id])
-            == self._request_identity(self._request_results[request_id])
-            for request_id in self._request_starts
+            self._request_identity(self._request_starts[key])
+            == self._request_identity(self._request_results[key])
+            for key in self._request_starts
         )
 
     def _terminal_matches_outcome(
@@ -313,16 +419,24 @@ class BatchReporter:
             and terminal.reason_code == outcome.reason_code
             and terminal.error_category
             == (result.error_category if result is not None else None)
+            and (
+                terminal.publication_confirmed is None
+                or terminal.publication_confirmed
+                == (outcome.disposition == "completed")
+            )
+            and (result is None or result.stage == outcome.stage)
         )
 
     @staticmethod
     def _request_identity(
         event: ExecutionEvent,
-    ) -> tuple[int | None, str | None, int | None, int | None, bool | None]:
+    ) -> tuple[object, ...]:
         return (
+            event.invocation_id,
             event.image_id,
             event.stage,
             event.generation,
+            event.admission,
             event.attempt_number,
             event.is_validation_retry,
         )

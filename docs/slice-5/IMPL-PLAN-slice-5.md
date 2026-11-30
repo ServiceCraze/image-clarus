@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-27
 
-**Status:** Phase A complete; B1–B4 implementation steps complete. B4 review status is Not accepted, pending re-review; its checked completion remains unchanged. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`; B3 implemented request ownership at `0.4.9` and corrected helper ownership at `0.4.10`; B4 integrated multi-request stage actors at `0.4.10` (full-suite evidence and behavioral race fixes at `0.4.11`; current closeout version `0.4.12`). See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), [B2 evidence](IMPL-B2-COMPLETED.md), [B3 evidence](IMPL-B3-COMPLETED.md), and [B4 evidence](IMPL-B4-COMPLETED.md). B5 and Phase C remain unstarted; CLI-boundary concurrency, broader OS-signal/process verification, and final delivery acceptance remain open. Completion does not imply reviewer acceptance.
+**Status:** Phase A and Phase B implementation steps B1–B5 are complete; Phase C remains unstarted. B4 review was accepted following Patch 013. B5's code correction was verified in review, while Patch 016 was Not accepted pending documentation reconciliation and re-review. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`; B3 implemented request ownership at `0.4.9` and corrected helper ownership at `0.4.10`; B4 integrated multi-request stage actors at `0.4.10` (behavioral fixes/full-suite evidence at `0.4.11`, closeout at `0.4.12`); B5 reconciled accounting and compatibility at `0.4.12` and corrected category handling at `0.4.13`. The current package version is `0.4.14`; the version-only bump does not relabel prior results. See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), [B2 evidence](IMPL-B2-COMPLETED.md), [B3 evidence](IMPL-B3-COMPLETED.md), [B4 evidence](IMPL-B4-COMPLETED.md), and [B5 evidence](IMPL-B5-COMPLETED.md). Phase C's real CLI/provider barriers, broader OS-signal/process verification, installed-artifact checks, and final delivery acceptance remain open. Completion does not imply reviewer acceptance.
 
 **Goal:** Add configurable concurrent LLM requests per stage while retaining one stage actor, serial stage decisions/publication, and existing batch, artifact, state and CLI behavior.
 
@@ -70,8 +70,8 @@ A1/A2 compare viable local refactoring choices against the existing seams and se
 - [x] Step B2 — Add suspendable stage driving with synchronous compatibility [CODE]
 - [x] Step B3 — Implement bounded request ownership and transport lifecycle [CODE]
 - [x] Step B4 — Integrate multi-request stage actors and shutdown [CODE]
-- [ ] Step B5 — Reconcile concurrent accounting and compatibility [CODE]
-- [ ] Phase B complete — configured same-stage concurrency and inherited behavior have focused evidence.
+- [x] Step B5 — Reconcile concurrent accounting and compatibility [CODE]
+- [x] Phase B complete — configured same-stage concurrency and inherited behavior have focused evidence; real CLI/provider and process-boundary verification remains in Phase C.
 
 ### Phase C — Verification and closeout
 
@@ -262,10 +262,10 @@ All steps execute in the order shown, including across phases. Each is estimated
 
 **Acceptance:**
 
-- [ ] Request/attempt and terminal accounting reconcile under out-of-order, retry, stale/duplicate and partial-failure scenarios without conflating requests and images.
-- [ ] Existing verbose/concise output contracts, sanitized categories, channels, exits and progress semantics pass focused tests with no new report format.
-- [ ] Omitted/`1`, sequential/single-image, empty and dry-run compatibility have observed evidence; dry-run remains metadata-only.
-- [ ] `IMPL-B5-COMPLETED.md` is created and linked in Outputs with actual tests/version, file inventory and scope disposition.
+- [x] Request/attempt and terminal accounting reconcile under out-of-order, retry, stale/duplicate and partial-failure scenarios without conflating requests and images.
+- [x] Existing verbose/concise output contracts, sanitized categories, channels, exits and progress semantics pass focused tests with no new report format.
+- [x] Omitted/`1`, sequential/single-image, empty and dry-run compatibility have observed evidence; dry-run remains metadata-only.
+- [x] `IMPL-B5-COMPLETED.md` is created and linked in Outputs with actual tests/version, file inventory and scope disposition.
 
 ### Phase C — Verification and closeout
 
@@ -516,7 +516,7 @@ This carries forward the parent's remaining capabilities without assigning new s
 
 **Open design items:** None at Phase A exit. A1's configuration/driver decisions are complete in its [record](IMPL-A1-COMPLETED.md); A2's bounded capacity, cleanup, arbitration, failure, accounting and implementation-readiness decisions are complete in the [A2 record](IMPL-A2-COMPLETED.md). No unresolved product choice is invented, and completed Slice 4 choices are not reopened.
 
-**Remaining execution:** Phase A and B1–B4 are complete; B1–B3 and B4 retain their implementation-version evidence in linked records. B5 remains unstarted, so Phase B is not complete. Phase C (C1–C5) remains unstarted: CLI/process-boundary concurrency, broader interruption/resume evidence, documentation alignment, full packaging checks, and final reconciliation remain open. B4's full-suite evidence and behavioral race fixes are at `0.4.11`; its later supplemental race tests were also run at `0.4.11`. The current closeout version is `0.4.12` and does not relabel those results; no full-suite result is claimed at `0.4.12`. Review status remains Not accepted, pending re-review.
+**Remaining execution:** Phase A and B1–B5 are complete; Phase B is complete. B5's original full-suite evidence is attributed to `0.4.12`, and its post-correction full suite to `0.4.13`. Phase C (C1–C5) remains unstarted: actual CLI/provider-barrier concurrency, broader OS-signal/process failure and resume evidence, usage documentation, installed-artifact/full packaging checks, and final evidence reconciliation remain open. B5's synthetic emitter/reducer tests and in-process CLI tests do not prove actual CLI provider barriers, nor do they deliver OS signals. B4 was accepted following Patch 013; B5's code correction was verified, while Patch 016 remains Not accepted pending documentation reconciliation and re-review. The current package version is `0.4.14`; the version-only bump does not relabel or rerun the earlier full suites.
 
 Any approved exception must name the requirement, exact change, reason, approval reference, owner and carry-forward milestone in this ledger and the relevant completion record. A failed or unavailable mandatory test stays unsatisfied unless explicitly dispositioned; a new issue outside a step's authority is reported, not silently repaired or deferred.
 

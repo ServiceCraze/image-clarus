@@ -9,7 +9,7 @@
 **Previous slice:** [`../slice-4/REQ-slice-4.md`](../slice-4/REQ-slice-4.md)  
 **Previous implementation:** [`../slice-4/IMPL-PLAN-slice-4.md`](../slice-4/IMPL-PLAN-slice-4.md)
 
-**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A and B1–B4 implementation are complete and ready for review. B4 integrates configured same-stage request overlap behind one serial stage actor; B5 accounting/compatibility reconciliation and Phase C real CLI/process verification and closeout remain unstarted. This is not full Slice 5 completion or review acceptance.
+**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A and Phase B implementation steps B1–B5 are complete; Phase C real CLI/provider/process verification and final closeout remain open. B4 was accepted following Patch 013; B5's code correction was verified, with documentation corrections pending re-review. This is not full Slice 5 completion or review acceptance.
 
 ## 1. Purpose and authority
 

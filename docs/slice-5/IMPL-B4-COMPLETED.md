@@ -1,6 +1,6 @@
 # Step B4 — Integrate multi-request stage actors and shutdown [CODE]
 
-**Status:** Complete; review status is Not accepted, pending re-review.
+**Status:** Complete; review accepted following Patch 013.
 
 **Scope deviations:** None.
 
@@ -49,7 +49,7 @@ After bumping to `0.4.12`, closeout verification returned:
 - `uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider tests/unit/test_slice5_review_races.py`: **4 passed in 0.50s**.
 - `uv run --no-sync --locked --extra dev ruff check .`: all checks passed; `ruff format --check .`: **249 files already formatted**.
 - The full-suite result above is attributed only to `0.4.11`; no full-suite result is claimed at `0.4.12`.
-- Review remains Not accepted pending re-review; the checked completion/acceptance status is preserved and does not claim reviewer acceptance.
+- At correction closeout, review remained Not accepted pending re-review. The subsequent review accepted B4 following Patch 013.
 
 ## Reachability and compatibility disposition
 
@@ -61,8 +61,8 @@ The integrated execution path is the concurrent coordinator's stage actor and re
 - Windows runtime behavior was not validated.
 - An ExifTool-dependent case was skipped and therefore is not evidence of actual ExifTool execution.
 - Real CLI/provider-barrier and installed-artifact concurrency evidence remains for C1/C4; B4 actor tests do not establish those boundaries.
-- B5 reporting/accounting and compatibility reconciliation is unstarted. Phase B and Phase C are not complete; Slice 5 acceptance is not claimed.
-- Review acceptance is separate and pending.
+- At B4 closeout, B5 and Phase C were unstarted. Subsequently, B5 was completed; Phase C and full Slice 5 acceptance remain open.
+- B4 review was accepted following Patch 013. B5 review is separate.
 
 ## Acceptance
 
