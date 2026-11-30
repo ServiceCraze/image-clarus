@@ -228,23 +228,79 @@ def actor_step(self, index, key, step):
 original_step = be._ConcurrentCoordinator._actor_step
 be._ConcurrentCoordinator._actor_step = actor_step
 
-entry_ids = count()
-def observe_entry(kind, original):
-    def wrapped(self, index, *args):
-        name = self.stage_names[index]
-        image_id = args[0] if kind == 'ingress' else args[0][0]
-        image = self.plan.rows[image_id][0]
-        ident = actor()
-        entry_id = next(entry_ids)
-        record({'kind':'stage_entry_start','entry_kind':kind,'entry_id':entry_id,'stage':name,'image':image,'actor':ident})
-        try:
-            return original(self, index, *args)
-        finally:
-            record({'kind':'stage_entry_end','entry_kind':kind,'entry_id':entry_id,'stage':name,'image':image,'actor':ident})
-    return wrapped
+interval_ids = count()
+def interval(kind, stage, image, callback):
+    ident = actor()
+    interval_id = next(interval_ids)
+    record({'kind':'semantic_start','boundary':kind,'interval_id':interval_id,'stage':stage,'image':str(image),'actor':ident})
+    try:
+        return callback()
+    finally:
+        record({'kind':'semantic_end','boundary':kind,'interval_id':interval_id,'stage':stage,'image':str(image),'actor':ident})
 
-be._ConcurrentCoordinator._actor_ingress = observe_entry('ingress', be._ConcurrentCoordinator._actor_ingress)
-be._ConcurrentCoordinator._actor_step = observe_entry('step', be._ConcurrentCoordinator._actor_step)
+original_functions = be._stage_functions
+def stage_functions(plan):
+    resolved = original_functions(plan)
+    wrapped = []
+    for stage, inspect_stage, execute_stage in resolved:
+        module_name = inspect_stage.__module__.rsplit('.', 1)[-1]
+        name = {'description': 'desc', 'structure': 'json'}.get(module_name, module_name)
+        def inspect(image, *args, _inspect=inspect_stage, _name=name, **kwargs):
+            result = interval('inspection', _name, image, lambda: _inspect(image, *args, **kwargs))
+            if probe_image is not None and Path(image).name == probe_image and _name == 'json':
+                probe_forwarded.set()
+            return result
+        wrapped.append((stage, inspect, execute_stage))
+    return tuple(wrapped)
+be._stage_functions = stage_functions
+
+# Deterministic diagnostic mode: park a desc ingress wrapper only after its
+# real terminal decision has forwarded this persisted image to json.
+probe_image = os.environ.get('CLARUS_HANDOFF_PROBE_IMAGE')
+probe_forwarded = threading.Event()
+original_ingress = be._ConcurrentCoordinator._actor_ingress
+def ingress(self, index, image_id):
+    name = self.stage_names[index]
+    image = self.plan.rows[image_id][0]
+    ident = actor()
+    probe = probe_image is not None and Path(image).name == probe_image
+    wrapper_id = next(interval_ids)
+    if probe:
+        record({'kind':'wrapper_start','interval_id':wrapper_id,'stage':name,'image':str(image),'actor':ident})
+    try:
+        result = original_ingress(self, index, image_id)
+        if probe and name == 'desc':
+            if not probe_forwarded.wait(5):
+                raise TimeoutError('downstream inspection did not reach handoff probe')
+        return result
+    finally:
+        if probe:
+            record({'kind':'wrapper_end','interval_id':wrapper_id,'stage':name,'image':str(image),'actor':ident})
+be._ConcurrentCoordinator._actor_ingress = ingress
+
+from image_clarus.stage_protocol import StageDriver
+original_invoke = StageDriver._invoke_stage
+def invoke_stage(self, context, result):
+    image = getattr(context, 'image', None)
+    output = str(getattr(context, 'output', ''))
+    stage = 'desc' if output.endswith('.desc.txt') else 'json' if output.endswith('.desc.json') else 'unknown'
+    if image is None:
+        return original_invoke(self, context, result)
+    return interval('continuation', stage, image, lambda: original_invoke(self, context, result))
+StageDriver._invoke_stage = invoke_stage
+
+original_publication = be.perform_publication
+def publication(step, services):
+    context = step.continuation
+    image = getattr(context, 'image', None)
+    stage = getattr(context, 'stage', None) or getattr(context, 'stage_name', None)
+    if image is None:
+        output = getattr(context, 'output', None)
+        image = str(output).removesuffix('.desc.txt').removesuffix('.desc.json') if output else 'unknown'
+    if stage is None:
+        stage = 'desc' if str(getattr(context, 'output', '')).endswith('.desc.txt') else 'json'
+    return interval('publication', stage, image, lambda: original_publication(step, services))
+be.perform_publication = publication
 """
     )
     return directory / "actor.jsonl"

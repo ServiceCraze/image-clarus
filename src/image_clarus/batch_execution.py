@@ -26,6 +26,7 @@ from image_clarus.provider_frame import (
 from image_clarus.results import PipelineResult, StageResult
 from image_clarus.stage_protocol import (
     ProviderResult,
+    PublicationResult,
     Publish,
     Request,
     StageDriver,
@@ -1457,6 +1458,7 @@ class _ActorLane:
     queued_responses: set[tuple] = field(default_factory=set)
     queued_requests: set[tuple[int, str, int]] = field(default_factory=set)
     queued_deferred: set[tuple[int, str, int]] = field(default_factory=set)
+    stage_faults: dict[tuple[int, str, int], list[bool]] = field(default_factory=dict)
 
 
 class _ConcurrentCoordinator:
@@ -1712,7 +1714,6 @@ class _ConcurrentCoordinator:
         self, stage_index: int, key: tuple[int, str, int], step: Any
     ) -> None:
         lane = self._lanes[stage_index]
-        driver = lane.drivers[key]
         image_id = key[0]
         job = self._jobs[image_id]
         if isinstance(step, WorkRequired):
@@ -1730,9 +1731,14 @@ class _ConcurrentCoordinator:
                 acknowledgement = perform_publication(step, self._services[image_id])
             except PublicationRefused:
                 del lane.drivers[key]
+                lane.stage_faults.pop(key, None)
                 self._not_attempted_image(job, "interrupted")
                 return
-            self._actor_step(stage_index, key, driver.advance(acknowledgement))
+            self._actor_step(
+                stage_index,
+                key,
+                self._advance_driver(stage_index, key, acknowledgement),
+            )
         elif isinstance(step, Terminal):
             name = self.stage_names[stage_index]
             result = step.result
@@ -1749,14 +1755,49 @@ class _ConcurrentCoordinator:
                 reason=result.reason_code,
                 error_category=result.error_category,
             )
+            stage_callback_failed = lane.stage_faults.get(key, [False])[0]
             del lane.drivers[key]
+            lane.stage_faults.pop(key, None)
             self._active.discard(image_id)
             if result.status == "failed":
-                self._failed(job, result)
+                self._failed(
+                    job,
+                    result,
+                    cause="internal_error" if stage_callback_failed else None,
+                )
             else:
                 self.forward(job)
         else:
             raise TypeError("invalid stage driver boundary")
+
+    def _advance_driver(
+        self,
+        stage_index: int,
+        key: tuple[int, str, int],
+        result: ProviderResult | PublicationResult | None = None,
+    ) -> Any:
+        """Advance a continuation, attributing exceptions from its stage callback.
+
+        Coordinator/protocol faults still escape to the actor-level abort path.
+        Only an exception raised by the stage's own resume callback is an image
+        failure and receives an ``internal`` stage result.
+        """
+        lane = self._lanes[stage_index]
+        driver = lane.drivers[key]
+        try:
+            step = driver.advance(result)
+        except BaseException:
+            if not lane.stage_faults[key][0]:
+                raise
+            step = Terminal(
+                StageResult(
+                    key[1],
+                    "failed",
+                    error_category="internal",
+                    message="Stage execution failed",
+                )
+            )
+        return step
 
     def _actor_ingress(self, stage_index: int, image_id: int) -> None:
         name = self.stage_names[stage_index]
@@ -1841,20 +1882,30 @@ class _ConcurrentCoordinator:
         lane = self._lanes[stage_index]
         if key in lane.drivers:
             raise RuntimeError("duplicate live stage continuation")
+        stage_fault = [False]
+
+        def invoke_stage(context: Any, result: Any) -> Any:
+            try:
+                return execute_stage(context, result)
+            except BaseException:
+                stage_fault[0] = True
+                raise
+
         driver = StageDriver(
             stage,
             initial,
             services,
-            start_or_resume=execute_stage,
+            start_or_resume=invoke_stage,
             on_transform_started=lambda: self._emit_transform(job, name),
             on_provider_request=lambda request: None,
         )
+        lane.stage_faults[key] = stage_fault
         lane.drivers[key] = driver
         if stage.uses_llm and not self._request_ledger.has_capacity(name):
             lane.deferred_work.append(key)
             lane.queued_deferred.add(key)
             return
-        self._actor_step(stage_index, key, driver.advance())
+        self._actor_step(stage_index, key, self._advance_driver(stage_index, key))
 
     def _emit_transform(self, job: _ImageJob, name: str) -> None:
         row = self.plan.rows[job.image_id]
@@ -1895,7 +1946,7 @@ class _ConcurrentCoordinator:
                 driver = lane.drivers.get(key)
                 if driver is None:
                     raise RuntimeError("response has no owning continuation")
-                following = driver.advance(result)
+                following = self._advance_driver(stage_index, key, result)
                 self._request_ledger.retire(pending)
                 if pending.thread is not None:
                     self._transport_threads.discard(pending.thread)
@@ -1949,7 +2000,9 @@ class _ConcurrentCoordinator:
                         continue
                     lane.deferred_work.popleft()
                     lane.queued_deferred.discard(key)
-                    self._actor_step(stage_index, key, driver.advance())
+                    self._actor_step(
+                        stage_index, key, self._advance_driver(stage_index, key)
+                    )
                     lane.lane_cursor = (which + 1) % 3
                     return True
                 with self._condition:
@@ -1984,7 +2037,9 @@ class _ConcurrentCoordinator:
                         continue
                     lane.deferred_work.popleft()
                     lane.queued_deferred.discard(key)
-                    self._actor_step(stage_index, key, driver.advance())
+                    self._actor_step(
+                        stage_index, key, self._advance_driver(stage_index, key)
+                    )
                     lane.lane_cursor = (which + 1) % 3
                     return True
         return False
@@ -2039,8 +2094,23 @@ class _ConcurrentCoordinator:
                 except BaseException:  # noqa: BLE001 - retain fatal cleanup ownership
                     self._actor_error = True
             with self._condition:
+                stage_name = key[1]
+                if not any(outcome.stage == stage_name for outcome in job.outcomes):
+                    generation = key[2]
+                    job.outcomes.append(
+                        StageOutcome(stage_name, "interrupted", None, "interrupted")
+                    )
+                    self._emit_stage_terminal(
+                        job.image_id,
+                        stage_name,
+                        generation,
+                        self.plan.rows[job.image_id][4],
+                        "interrupted",
+                        reason="interrupted",
+                    )
                 self._stop_unstarted_locked(job, reason=self._settle_reason())
             lane.drivers.pop(key, None)
+            lane.stage_faults.pop(key, None)
         with self._condition:
             active = tuple(self._active)
         for image_id in active:

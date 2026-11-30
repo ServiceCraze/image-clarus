@@ -874,16 +874,26 @@ def test_provider_failure_is_request_local_under_each_pipeline_policy(
         assert failed_outcomes["json"].reason_code == "stage_not_run_after_failure"
     peer_disposition = by_name[peer.name].stages[0].disposition
     if policy == "abort":
-        assert peer_disposition == "not_attempted"
-        assert by_name[peer.name].stages[0].reason_code == "batch_aborted"
+        # This peer has already entered provider I/O (see `entered` above), so
+        # it is active rather than queued when abort closes dispatch. The actor
+        # settles its own in-flight stage as interrupted; only queued work is
+        # coordinator-settled as not_attempted/batch_aborted.
+        assert peer_disposition == "interrupted"
+        assert by_name[peer.name].stages[0].reason_code == "interrupted"
+        assert by_name[peer.name].stages[1].disposition == "not_attempted"
+        assert by_name[peer.name].stages[1].reason_code == "batch_aborted"
     else:
         assert peer_disposition == "completed"
     if expect_third:
         assert by_name[third.name].stages[0].disposition == "completed"
         assert third.name in desc_calls
     else:
-        assert by_name[third.name].stages[0].disposition == "not_attempted"
-        assert by_name[third.name].stages[0].reason_code == "batch_aborted"
+        # Abort can race with the next FIFO dequeue: if the actor has already
+        # taken this image, its active stage is actor-settled as interrupted.
+        # The queued case remains covered by the peer's later-stage assertion.
+        assert by_name[third.name].stages[0].disposition == "interrupted"
+        assert by_name[third.name].stages[0].reason_code == "interrupted"
+        assert third.name in desc_calls
 
 
 def test_retry_is_admitted_into_freed_slot_while_another_request_stays_pending(
@@ -984,7 +994,11 @@ def test_late_mismatched_provider_result_is_rejected_without_publication(
     )
     assert result.exit_code != 0
     assert len(result.images) == 1
-    assert result.images[0].stages[0].disposition == "not_attempted"
+    # A mismatched response faults this active driver; actor-owned cleanup marks
+    # its stage interrupted, rather than treating the image as never attempted.
+    assert result.images[0].stages[0].disposition == "interrupted"
+    assert result.images[0].stages[0].reason_code == "interrupted"
+    assert result.images[0].stages[0].result is None
     assert publications == []
     assert not Path(f"{image}.desc.txt").exists()
     assert sum(event.kind == "image_finalized" for event in events) == 1

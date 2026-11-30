@@ -1,6 +1,6 @@
 # Step C1 — Verify request concurrency through the real CLI [TEST]
 
-**Status:** Complete and ready for review. C1 is complete; C2–C5 and Phase C remain open. Review acceptance is separate.
+**Status:** Complete. At C1 closeout C2–C5 and Phase C remained open; C2 was subsequently completed. Review acceptance is separate.
 
 **Scope deviations:** None.
 
@@ -33,7 +33,7 @@
 - `test_continuously_eligible_lanes_are_serviced_within_three_turns` exercises the production actor's lane selector for 90 performed turns using controlled ledger and driver collaborators, continually replenishing response, request, fresh ingress and deferred work. It checks the three-turn bound for the three actor lanes and fresh/deferred alternation. This is deterministic arbitration evidence, not a claim of sustained real HTTP traffic or a wall-clock bound. `test_capacity_and_dispatch_closure_make_lanes_ineligible` checks capacity and closed-dispatch eligibility at the same controlled boundary.
 - The `0.4.16` correction checks every continuously eligible lane's age after every performed turn, including before its first service and after its last, and checks fresh/deferred alternation across the entire ingress sequence. The earlier assertion checked a lane only when served and inspected only the first 12 ingress turns.
 - `test_bypass_confirmation_reaches_downstream_while_same_stage_requests_held` holds two real loopback description requests at the configured limit and observes persisted-description confirmation reach the JSON provider before releasing either. `test_ready_response_and_queued_request_progress_amid_bypass_confirmations` observes a released description response published and another eligible request reach the provider while other description and JSON requests remain held. The latter dispatch occurs after a description slot is freed, not while that stage remains full.
-- Both real-CLI scenarios verify request identities, artifacts, source bytes and summaries. Explicit child-side instrumentation records ingress (including inspection/confirmation) and step entry/exit for both stages and checks for concurrent cross-stage activity on the same image. The observations are limited to these controlled scenarios; no live provider or universal scheduling proof is claimed.
+- Both real-CLI scenarios verify request identities, artifacts, source bytes and summaries. Explicit child-side instrumentation records actual stage inspection, continuation callbacks, and publication for both stages and checks for concurrent cross-stage activity on the same image. A controlled handoff test distinguishes the coordinator's post-forward bookkeeping from stage work; a negative control confirms that overlapping semantic intervals are rejected. The observations are limited to these controlled scenarios; no live provider or universal scheduling proof is claimed.
 
 ### Admission, correction, compatibility, and real ExifTool (plan E07/E08)
 
@@ -90,9 +90,9 @@ Disposable-copy mutation probes confirmed that the corrected test fails when a r
 ## Boundaries and remaining evidence
 
 - The provider is a synthetic loopback server, not a live provider. Actor serialization is established through explicitly labeled child-process instrumentation; it is not inferred from HTTP overlap.
-- This closes C1 only. C2's real signals, concurrent failure/shutdown/resume and stale-result cross-boundary scenarios remain open. C3 usage documentation beyond the required current-status/index cross-links, C4 installed-artifact/Python 3.12/package/build gates, and C5 final requirement reconciliation remain open.
+- C1 closed only its own work. C2's real signals, concurrent failure/shutdown/resume and stale-result cross-boundary scenarios were subsequently addressed in the [C2 record](IMPL-C2-COMPLETED.md). C3 usage documentation beyond the required current-status/index cross-links, C4 installed-artifact/Python 3.12/package/build gates, and C5 final requirement reconciliation remain open.
 - Linux was tested. No Windows runtime claim, remote cancellation/billing claim, throughput guarantee, or installed-wheel claim is made.
-- E04 remains pending overall for C2 stale/mismatched/duplicate evidence. E09–E11, E12's broader C2 portion and E13 remain pending. No full Slice 5 or Phase C completion is claimed.
+- At C1 closeout, E04, E09–E11, E12's broader C2 portion and E13 remained pending. Subsequent [C2 evidence](IMPL-C2-COMPLETED.md) addresses E04 and E09–E12; E13 remains pending. No full Slice 5 or Phase C completion is claimed.
 
 ## Acceptance
 

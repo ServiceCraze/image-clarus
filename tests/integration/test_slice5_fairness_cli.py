@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
 from test_single_image_pipeline import METADATA, png
 from test_slice5_concurrency_cli import (
     WAIT,
@@ -22,35 +23,37 @@ from test_slice5_concurrency_cli import (
 )
 
 
-def _assert_same_image_stages_do_not_overlap(case: CliCase) -> None:
-    """Check ingress/step intervals, ignoring synchronous same-thread nesting."""
-    trace = [json.loads(line) for line in case.trace.read_text().splitlines()]
+def _assert_semantic_intervals(trace, *, require_stages=True) -> None:
+    """Reject cross-stage concurrent inspection/callback/publication intervals."""
     active: dict[str, list[dict]] = {}
-    open_entries = {}
-    seen = {"ingress": set(), "step": set()}
+    opened = {}
+    seen = {
+        boundary: set() for boundary in ("inspection", "continuation", "publication")
+    }
     for row in trace:
-        if row.get("kind") not in {"stage_entry_start", "stage_entry_end"}:
+        if row.get("kind") not in {"semantic_start", "semantic_end"}:
             continue
-        entry_id = row["entry_id"]
-        if row["kind"] == "stage_entry_start":
-            seen[row["entry_kind"]].add(row["stage"])
+        interval_id = row["interval_id"]
+        if row["kind"] == "semantic_start":
+            boundary = row["boundary"]
+            seen[boundary].add(row["stage"])
             running = active.setdefault(row["image"], [])
             assert not any(
                 prior["stage"] != row["stage"] and prior["actor"] != row["actor"]
                 for prior in running
-            ), ("same image entered different stage actors concurrently", running, row)
+            ), ("same image had cross-stage semantic work concurrently", running, row)
+            assert interval_id not in opened, (interval_id, row)
+            opened[interval_id] = row
             running.append(row)
-            assert entry_id not in open_entries, (entry_id, row)
-            open_entries[entry_id] = row
         else:
-            start = open_entries.pop(entry_id, None)
-            assert start is not None, ("stage entry ended without start", row)
+            start = opened.pop(interval_id, None)
+            assert start is not None, ("semantic interval ended without start", row)
             assert (
                 start["image"],
                 start["stage"],
                 start["actor"],
-                start["entry_kind"],
-            ) == (row["image"], row["stage"], row["actor"], row["entry_kind"]), (
+                start["boundary"],
+            ) == (row["image"], row["stage"], row["actor"], row["boundary"]), (
                 start,
                 row,
             )
@@ -58,16 +61,19 @@ def _assert_same_image_stages_do_not_overlap(case: CliCase) -> None:
             running.remove(start)
             if not running:
                 active.pop(row["image"])
-    assert not open_entries, open_entries
+    assert not opened, opened
     assert not active, active
-    assert seen["ingress"] == {"desc", "json"}, (
-        "ingress instrumentation missed a stage",
-        seen,
-    )
-    assert seen["step"] == {"desc", "json"}, (
-        "step instrumentation missed a stage",
-        seen,
-    )
+    if require_stages:
+        for boundary, stages in seen.items():
+            assert stages == {"desc", "json"}, (
+                f"semantic {boundary} instrumentation missed a stage",
+                seen,
+            )
+
+
+def _assert_same_image_stages_do_not_overlap(case: CliCase) -> None:
+    trace = [json.loads(line) for line in case.trace.read_text().splitlines()]
+    _assert_semantic_intervals(trace)
 
 
 def test_bypass_confirmation_reaches_downstream_while_same_stage_requests_held(
@@ -245,3 +251,109 @@ def test_ready_response_and_queued_request_progress_amid_bypass_confirmations(
         _assert_same_image_stages_do_not_overlap(case)
     finally:
         case.close()
+
+
+def test_wrapper_handoff_overlap_is_not_semantic_stage_overlap(tmp_path):
+    """A forwarded image can overlap its old ingress wrapper bookkeeping."""
+    case = CliCase(tmp_path)
+    case.env["CLARUS_HANDOFF_PROBE_IMAGE"] = "image-0.png"
+    image = case.image(0, persisted=True)
+    other = case.image(1, persisted=True)
+    case.configure({"desc": 2, "json": 2})
+    process = case.start([image, other], ["desc", "json"])
+    try:
+        stdout, _ = _finish(case, process)
+        assert (
+            "actual stage=desc evaluated=2" in stdout
+            and "actual stage=json evaluated=2" in stdout
+        )
+        rows = [json.loads(line) for line in case.trace.read_text().splitlines()]
+        wrapper_start = next(
+            index
+            for index, row in enumerate(rows)
+            if row.get("kind") == "wrapper_start"
+            and row.get("stage") == "desc"
+            and row.get("image") == str(image)
+        )
+        wrapper_end = next(
+            index
+            for index, row in enumerate(rows)
+            if row.get("kind") == "wrapper_end"
+            and row.get("interval_id") == rows[wrapper_start]["interval_id"]
+        )
+        json_inspection_start = next(
+            index
+            for index, row in enumerate(rows)
+            if row.get("kind") == "semantic_start"
+            and row.get("boundary") == "inspection"
+            and row.get("stage") == "json"
+            and row.get("image") == str(image)
+        )
+        json_inspection_end = next(
+            index
+            for index, row in enumerate(rows)
+            if row.get("kind") == "semantic_end"
+            and row.get("interval_id") == rows[json_inspection_start]["interval_id"]
+        )
+        assert (
+            wrapper_start < json_inspection_start < json_inspection_end < wrapper_end
+        ), rows
+        assert _artifact(image, "desc") == "img-0"
+        assert json.loads(_artifact(image, "json"))["metadata"]["title"] == "img-0"
+    finally:
+        case.close()
+
+
+def test_same_image_cross_stage_concurrent_work_is_rejected():
+    """Negative bite check: actual concurrent stage work fails the assertion."""
+    rows = []
+    rendezvous = threading.Barrier(3)
+
+    def stage_work(stage, boundary, interval_id):
+        actor = threading.current_thread().name
+        rows.append(
+            {
+                "kind": "semantic_start",
+                "boundary": boundary,
+                "interval_id": interval_id,
+                "stage": stage,
+                "image": "same-image",
+                "actor": actor,
+            }
+        )
+        rendezvous.wait(WAIT)
+        rows.append(
+            {
+                "kind": "semantic_end",
+                "boundary": boundary,
+                "interval_id": interval_id,
+                "stage": stage,
+                "image": "same-image",
+                "actor": actor,
+            }
+        )
+
+    workers = [
+        threading.Thread(
+            target=stage_work, args=("desc", "continuation", 1), name="desc-actor"
+        ),
+        threading.Thread(
+            target=stage_work, args=("json", "inspection", 2), name="json-actor"
+        ),
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        rendezvous.wait(WAIT)
+        for worker in workers:
+            worker.join(WAIT)
+            assert not worker.is_alive()
+        with pytest.raises(
+            AssertionError,
+            match="same image had cross-stage semantic work concurrently",
+        ):
+            _assert_semantic_intervals(rows, require_stages=False)
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.join(WAIT)
