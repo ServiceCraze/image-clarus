@@ -90,7 +90,7 @@ Disposable-copy mutation probes confirmed that the corrected test fails when a r
 ## Boundaries and remaining evidence
 
 - The provider is a synthetic loopback server, not a live provider. Actor serialization is established through explicitly labeled child-process instrumentation; it is not inferred from HTTP overlap.
-- C1 closed only its own work. C2's real signals, concurrent failure/shutdown/resume and stale-result cross-boundary scenarios were subsequently addressed in the [C2 record](IMPL-C2-COMPLETED.md). C3 usage documentation beyond the required current-status/index cross-links, C4 installed-artifact/Python 3.12/package/build gates, and C5 final requirement reconciliation remain open.
+- C1 closed only its own work. At C1 closeout, C3 usage documentation beyond the required current-status/index cross-links, C4 installed-artifact/Python 3.12/package/build gates, and C5 final requirement reconciliation remained open. The [C3 record](IMPL-C3-COMPLETED.md) subsequently records completion of its usage documentation scope; C4 and C5 remain open. C2's real signals, concurrent failure/shutdown/resume and stale-result cross-boundary scenarios were addressed in the [C2 record](IMPL-C2-COMPLETED.md).
 - Linux was tested. No Windows runtime claim, remote cancellation/billing claim, throughput guarantee, or installed-wheel claim is made.
 - At C1 closeout, E04, E09–E11, E12's broader C2 portion and E13 remained pending. Subsequent [C2 evidence](IMPL-C2-COMPLETED.md) addresses E04 and E09–E12; E13 remains pending. No full Slice 5 or Phase C completion is claimed.
 

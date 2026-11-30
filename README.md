@@ -170,6 +170,34 @@ Directory and pattern discovery accepts extensions `jpg,jpeg,png,webp,tif,tiff` 
 
 `--dry-run` validates configuration and discovers paths, then reports provisional per-image predictions, a completed plan and estimated initial plan/queue memory. It does not probe ExifTool, call a provider, open state, recover sidecars, or read image or sidecar contents. Existing-output predictions use metadata and must be confirmed during execution; invalid artifacts, recovery and concurrent changes can alter outcomes. A valid empty batch still gets static validation but skips runtime-only provider/ExifTool preflight. An early failure before a complete plan reports the estimate unavailable. The byte estimate is a runtime-specific shallow estimate of retained initial identities, provenance, rows, queues and tracking containers, not a measurement of peak memory or a bound; it excludes discovery/sort structures, stage execution, provider payloads and other runtime objects.
 
+### Per-stage provider request concurrency
+
+`stages.<stage>.max_concurrent_requests` is a positive integer and defaults to `1` for every stage. Set it in YAML or with the existing `--set` option; repeated `--set` assignments follow the normal left-to-right override rules. For example:
+
+```yaml
+stages:
+  desc:
+    max_concurrent_requests: 2
+  json:
+    max_concurrent_requests: 3
+  xmp:
+    max_concurrent_requests: 1
+```
+
+Or override selected values on one invocation:
+
+```sh
+image-clarus process ./collection --config ./examples/config.yaml --stages desc,json --dry-run \
+  --set stages.desc.max_concurrent_requests=2 \
+  --set stages.json.max_concurrent_requests=3
+```
+
+Each selected LLM stage has its own independent ceiling. The ceilings do not combine: stages may each have requests outstanding at the same time even when configured with the same provider or model. Within a stage, one actor still performs stage decisions, validation and publication serially; only provider requests for different images may overlap. Responses can finish out of order. The setting is a maximum, not a promise to fill every slot or improve throughput or latency. `xmp` accepts and validates the setting but does not use it for execution.
+
+Each outstanding request occupies one slot, including a JSON validation-feedback retry; retries do not get extra capacity. This is separate from `--max-work-files`, which limits distinct images initially admitted for predicted LLM work. A single admitted image can use more than one stage and its configured retries without consuming additional image-admission slots. Corrective inference and exclusions retain the existing rules described above.
+
+`--no-inter-stage-concurrency` keeps image-first sequential processing regardless of these values. On SIGINT or SIGTERM, local dispatch stops and outstanding local requests are cancelled/cleaned up according to the tested process boundary; already-admitted safe writes may finish. This cannot guarantee that a remote provider stops computation or billing. Eligible category accumulation is finalized per image after its selected stages finish; concurrent processing does not add a global barrier. Consequently, another image's prompt may observe a different `state.categories.known` snapshot depending on when that image is finalized. See [Slice 5 C1 evidence](docs/slice-5/IMPL-C1-COMPLETED.md) and [C2 evidence](docs/slice-5/IMPL-C2-COMPLETED.md); these controlled Linux/loopback results make no provider throughput or remote-cancellation claim.
+
 ### Work allowance and progress
 
 `--max-work-files N` (positive integer; default unlimited, reset with `--no-max-work-files`) limits distinct images initially admitted for predicted selected LLM work, not total files, requests, runtime or memory. `pipeline.max_work_files` is its config key. Planning classifies images as admitted, no predicted LLM work, or known excluded. Slots are not replenished if an admitted image later skips or fails. Known excluded images never run LLM inference, but selected non-LLM stages remain eligible under normal prerequisite and failure policies. A predicted existing artifact is validated at execution; invalid JSON is a stage failure even for an excluded image, not an assumed skip. `--regenerate` makes selected LLM outputs potential work.
@@ -260,4 +288,4 @@ ExifTool synthetic round trips are not digiKam interoperability tests. In manual
 - [Slice 2 requirements](docs/slice-2/REQ-slice-2.md), [discovery](docs/slice-2/DISCOVERY-slice-2.md), and [implementation plan](docs/slice-2/IMPL-PLAN-slice-2.md) — complete; see the [C5 closeout](docs/slice-2/IMPL-C5-COMPLETED.md) for the accepted prompt-control gap and evidence boundaries
 - [Slice 3 requirements](docs/slice-3/REQ-slice-3.md) and [implementation plan](docs/slice-3/IMPL-PLAN-slice-3.md)
 - [Slice 4 requirements](docs/slice-4/REQ-slice-4.md) and [implementation plan](docs/slice-4/IMPL-PLAN-slice-4.md) — complete and ready for review; see the [C4 evidence](docs/slice-4/IMPL-C4-COMPLETED.md).
-- [Slice 5 requirements](docs/slice-5/REQ-slice-5.md) and [implementation plan](docs/slice-5/IMPL-PLAN-slice-5.md) — Phase A, Phase B B1–B5, and Phase C C1 are complete and ready for review; C2–C5 remain open. See the [C1 real CLI/provider-boundary evidence](docs/slice-5/IMPL-C1-COMPLETED.md). The stable full suite and lint passed at `0.4.14`; the current package version is `0.4.15`, which does not relabel that evidence. Slice 5 overall is not complete.
+- [Slice 5 requirements](docs/slice-5/REQ-slice-5.md) and [implementation plan](docs/slice-5/IMPL-PLAN-slice-5.md) — Phase A, Phase B B1–B5, and Phase C C1–C3 are complete; C4–C5 remain open. See the [C1 evidence](docs/slice-5/IMPL-C1-COMPLETED.md), [C2 evidence](docs/slice-5/IMPL-C2-COMPLETED.md), and [C3 record](docs/slice-5/IMPL-C3-COMPLETED.md). The C2 full suite passed at `0.4.17`; the current package version is `0.4.18` and does not relabel that evidence. Slice 5 overall is not complete.

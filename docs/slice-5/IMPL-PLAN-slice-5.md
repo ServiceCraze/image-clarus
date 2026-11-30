@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-27
 
-**Work progress:** Phase A and Phase B implementation steps B1–B5 are complete. Phase C steps C1 and C2 are complete; C3–C5 remain open. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`; B3 implemented request ownership at `0.4.9` and corrected helper ownership at `0.4.10`; B4 integrated multi-request stage actors at `0.4.10` (behavioral fixes/full-suite evidence at `0.4.11`, closeout at `0.4.12`); B5 reconciled accounting and compatibility at `0.4.12` and corrected category handling at `0.4.13`. C1's original full suite ran at `0.4.14`, with subsequent fairness evidence at `0.4.15` and `0.4.16`; C2 verification and the current package version are `0.4.17`. See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), [B2 evidence](IMPL-B2-COMPLETED.md), [B3 evidence](IMPL-B3-COMPLETED.md), [B4 evidence](IMPL-B4-COMPLETED.md), [B5 evidence](IMPL-B5-COMPLETED.md), [C1 evidence](IMPL-C1-COMPLETED.md), and [C2 evidence](IMPL-C2-COMPLETED.md). C3 usage documentation, C4 packaging/regression checks, and C5 final reconciliation remain open.
+**Work progress:** Phase A and Phase B implementation steps B1–B5 are complete. Phase C steps C1–C3 are complete; C4 and C5 remain open. A1 froze the driver/configuration contract at `0.4.5`; A2 froze lifecycle safety/readiness at `0.4.6`; B1 implemented configuration at `0.4.7`; B2 implemented the shared driver at `0.4.8`; B3 implemented request ownership at `0.4.9` and corrected helper ownership at `0.4.10`; B4 integrated multi-request stage actors at `0.4.10` (behavioral fixes/full-suite evidence at `0.4.11`, closeout at `0.4.12`); B5 reconciled accounting and compatibility at `0.4.12` and corrected category handling at `0.4.13`. C1's original full suite ran at `0.4.14`, with subsequent fairness evidence at `0.4.15` and `0.4.16`; C2 verification was at `0.4.17`; C3 usage documentation and the current package version are `0.4.18`. See the [A1 contract](IMPL-A1-COMPLETED.md), [A2 lifecycle handoff](IMPL-A2-COMPLETED.md), [B1 evidence](IMPL-B1-COMPLETED.md), [B2 evidence](IMPL-B2-COMPLETED.md), [B3 evidence](IMPL-B3-COMPLETED.md), [B4 evidence](IMPL-B4-COMPLETED.md), [B5 evidence](IMPL-B5-COMPLETED.md), [C1 evidence](IMPL-C1-COMPLETED.md), [C2 evidence](IMPL-C2-COMPLETED.md), and [C3 evidence](IMPL-C3-COMPLETED.md). Only C4 packaging/regression checks and C5 final reconciliation remain open.
 
 **Goal:** Add configurable concurrent LLM requests per stage while retaining one stage actor, serial stage decisions/publication, and existing batch, artifact, state and CLI behavior.
 
@@ -77,7 +77,7 @@ A1/A2 compare viable local refactoring choices against the existing seams and se
 
 - [x] Step C1 — Verify request concurrency through the real CLI [TEST] — [completion evidence](IMPL-C1-COMPLETED.md)
 - [x] Step C2 — Verify concurrent failures interruption and resume [TEST]
-- [ ] Step C3 — Document verified concurrency behavior [DOCS]
+- [x] Step C3 — Document verified concurrency behavior [DOCS] — [completion evidence](IMPL-C3-COMPLETED.md)
 - [ ] Step C4 — Run regression packaging and quality checks [TEST]
 - [ ] Step C5 — Reconcile evidence and close Slice 5 [DOCS]
 - [ ] Phase C complete — required evidence, package checks and documentation are reconciled.
@@ -340,10 +340,10 @@ All steps execute in the order shown, including across phases. Each is estimated
 
 **Acceptance:**
 
-- [ ] README/sample and parent docs accurately describe verified controls, scope, compatibility and limitations with default `1` and no claim of additional stage workers.
-- [ ] Sample validation, provider-free documented command checks, local links and privacy checks have actual outcomes; no live calls or private inputs were used.
-- [ ] Historical evidence and REQ acceptance status are preserved; new implementation claims cite the appropriate Slice 5 records.
-- [ ] `IMPL-C3-COMPLETED.md` is created and linked in Outputs with file inventory, checks/version and scope disposition.
+- [x] README/sample and parent docs accurately describe verified controls, scope, compatibility and limitations with default `1` and no claim of additional stage workers.
+- [x] Sample validation, provider-free documented command checks, local links and privacy checks have actual outcomes; no live calls or private inputs were used.
+- [x] Historical evidence and REQ acceptance status are preserved; new implementation claims cite the appropriate Slice 5 records.
+- [x] `IMPL-C3-COMPLETED.md` is created and linked in Outputs with file inventory, checks/version and scope disposition.
 
 #### Step C4 — Run regression packaging and quality checks [TEST]
 
@@ -432,7 +432,7 @@ All rows start **Pending**. Each completion record names actual tests, commands,
 | E10 | S5-03/05; Shutdown and owned resources | Multiple held requests, real SIGINT/SIGTERM, configured abort, spawn/registration/transfer races; no new dispatch, no stale publication, all owned children/helpers retained to cleanup, no leaked lifecycle | B3, B4 | C2 | Complete — [C2 evidence](IMPL-C2-COMPLETED.md), with platform boundaries |
 | E11 | S5-04/05; Publication, state and resume | Stop/result/publication gate races, drained admitted writes and real outcomes, safe recovery, fresh CLI rescan/skip, per-image state retained, final accumulation timing/disable/interruption and nonblocking errors preserved | B4 | C2 | Complete — [C2 evidence](IMPL-C2-COMPLETED.md) and inherited state/recovery regressions |
 | E12 | S5-06/07; Observable accounting | Per-stage evaluated/transformed/outcomes, exact request/retry/distinct/corrective counts and accounted progress; truthful partial exits, concise single-image output, channels and sanitized categories | B5 | C1, C2 | Complete — [C1](IMPL-C1-COMPLETED.md) and [C2](IMPL-C2-COMPLETED.md) evidence |
-| E13 | S5-07; Regression and delivery | Focused plus full 3.13/3.12 suites, actual ExifTool and installed-artifact overlap/compatibility/resources, lint/format/build/lock/version; final docs and version-attributed limits | All B steps | C3, C4, C5 | Pending |
+| E13 | S5-07; Regression and delivery | Focused plus full 3.13/3.12 suites, actual ExifTool and installed-artifact overlap/compatibility/resources, lint/format/build/lock/version; final docs and version-attributed limits | All B steps | C3, C4, C5 | Pending — C3 documentation is complete; C4/C5 evidence remains open |
 
 ## 7. Verification execution
 
@@ -516,7 +516,7 @@ This carries forward the parent's remaining capabilities without assigning new s
 
 **Open design items:** None at Phase A exit. A1's configuration/driver decisions are complete in its [record](IMPL-A1-COMPLETED.md); A2's bounded capacity, cleanup, arbitration, failure, accounting and implementation-readiness decisions are complete in the [A2 record](IMPL-A2-COMPLETED.md). No unresolved product choice is invented, and completed Slice 4 choices are not reopened.
 
-**Remaining execution:** Phase A and B1–B5 are complete; Phase B is complete. B5's original full-suite evidence is attributed to `0.4.12`, and its post-correction full suite to `0.4.13`. C1 and C2 are complete; C3–C5 remain open for usage documentation, installed-artifact/full packaging checks, and final evidence reconciliation. C2's real CLI and signal evidence is recorded separately from B5's synthetic emitter/reducer and in-process CLI tests. The current package version is `0.4.17`; earlier full suites retain their original version attribution.
+**Remaining execution:** Phase A and B1–B5 are complete; Phase B is complete. B5's original full-suite evidence is attributed to `0.4.12`, and its post-correction full suite to `0.4.13`. C1, C2 and C3 are complete; only C4 installed-artifact/full packaging checks and C5 final evidence reconciliation remain open. C2's real CLI and signal evidence is recorded separately from B5's synthetic emitter/reducer and in-process CLI tests. C3 usage-documentation evidence and the current package version are `0.4.18`; earlier full suites retain their original version attribution.
 
 Any approved exception must name the requirement, exact change, reason, approval reference, owner and carry-forward milestone in this ledger and the relevant completion record. A failed or unavailable mandatory test stays unsatisfied unless explicitly dispositioned; a new issue outside a step's authority is reported, not silently repaired or deferred.
 

@@ -15,13 +15,16 @@ models:
 stages:
   desc:
     model: vision
+    max_concurrent_requests: 1
   json:
     model: text
+    max_concurrent_requests: 1
     validation_retries: 0
     include_prompt_sha256: false
     # Advisory complete paths or single segments; [] means no preference.
     preferred_categories: []
   xmp:
+    max_concurrent_requests: 1
     # Omit for the same default; "" means no prefix and no tag deletions.
     tag_root: ai
     tag_limit: 10
