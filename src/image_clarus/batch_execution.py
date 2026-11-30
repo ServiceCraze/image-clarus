@@ -46,6 +46,9 @@ CHILD_STARTUP_ALLOWANCE_SECONDS = 30.0
 # reapable at once, and the actor must never block on it.
 CHILD_REAP_ALLOWANCE_SECONDS = 5.0
 
+# Bound how long a POSIX pipe readiness wait can delay cooperative shutdown.
+CHILD_CANCEL_POLL_SECONDS = 0.05
+
 # One pipe read at a time; large image frames stream in bounded chunks.
 CHILD_READ_CHUNK = 1 << 20
 
@@ -762,12 +765,15 @@ class ChildProvider:
     def _wait(self, stream: Any, writing: bool) -> bool:
         """Wait until `stream` is ready for `writing`, bounded by the deadline.
 
-        The deadline is re-read every pass so `terminate()` cannot strand this
-        wait. Readiness alone is never trusted: callers still retry on
+        Poll cancellation as well as the deadline; closing a descriptor from
+        another thread does not necessarily wake an active select. Readiness
+        alone is never trusted: callers still retry on
         `BlockingIOError`, so a race between "ready" and "would block" cannot
         turn into an unbounded wait.
         """
         while True:
+            if self._is_cancelled():
+                return False
             deadline = self._deadline
             if deadline is None:
                 return True
@@ -776,10 +782,11 @@ class ChildProvider:
                 self._exhausted = True
                 return False
             try:
+                wait_for = min(remaining, CHILD_CANCEL_POLL_SECONDS)
                 if writing:
-                    _, ready, _ = select.select([], [stream], [], remaining)
+                    _, ready, _ = select.select([], [stream], [], wait_for)
                 else:
-                    ready, _, _ = select.select([stream], [], [], remaining)
+                    ready, _, _ = select.select([stream], [], [], wait_for)
             except (OSError, ValueError):
                 return False
             if ready:

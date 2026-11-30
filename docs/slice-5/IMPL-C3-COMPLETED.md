@@ -34,6 +34,10 @@ uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider \
 
 `ruff check .` passed; `ruff format --check .` reported `266 files already formatted`; `uv lock --check` passed; and `image-clarus --version` reported `image-clarus 0.4.18`. The full suite of **2,287 passed** belongs to C2 at `0.4.17`, not this documentation change. Fresh Python-version matrix, full regression, packaging and installed-artifact checks remain assigned to C4.
 
+## Subsequent progress
+
+C4 subsequently completed fresh full-suite, quality, packaging, installed-artifact, reachability, privacy, and documentation checks at `0.4.19`; see [IMPL-C4-COMPLETED.md](IMPL-C4-COMPLETED.md) for exact results, failed pre-fix runs, artifact identities, and limitations. This later result does not change C3's `0.4.18` test attribution or imply completion of C5, Phase C, or Slice 5.
+
 ## Acceptance
 
 - [x] README/sample and parent docs accurately describe verified controls, scope, compatibility and limitations with default `1` and no claim of additional stage workers.

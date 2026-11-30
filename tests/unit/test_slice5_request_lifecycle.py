@@ -437,6 +437,163 @@ def test_capacity_is_retained_until_transport_cleanup_and_join_finish():
     )
 
 
+def test_pipe_wait_rechecks_cancellation_after_unready_poll(monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    stop = SimpleNamespace(signum=None)
+    provider = ChildProvider(stop)
+    provider._deadline = time.monotonic() + 10
+    waits = []
+
+    def select_after_stop(readers, writers, errors, timeout):
+        waits.append(timeout)
+        stop.signum = 15
+        # A second call would be ready, exposing a missing cancellation check.
+        return (readers if len(waits) > 1 else [], [], [])
+
+    monkeypatch.setattr(batch_execution.select, "select", select_after_stop)
+    assert not provider._wait(object(), writing=False)
+    assert len(waits) == 1
+    assert 0 < waits[0] <= batch_execution.CHILD_CANCEL_POLL_SECONDS
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real select-on-pipe path is POSIX-only")
+def test_shutdown_cancels_real_transport_while_pipe_writer_holds_pipe(
+    tmp_path, monkeypatch
+):
+    """Cancellation must wake select even while a writer still owns stdout."""
+    import subprocess
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    ledger = _ledger({"desc": 1})
+    ready_file = tmp_path / "pipe-child-ready"
+    script = "import sys,time; sys.stdin.buffer.read(); open(sys.argv[1],'w').write('ready'); time.sleep(30)"
+    real_popen = subprocess.Popen
+    real_select = batch_execution.select.select
+    read_wait_entered = threading.Event()
+
+    def observe_select(readers, writers, errors, timeout=None):
+        if readers:
+            read_wait_entered.set()
+        return real_select(readers, writers, errors, timeout)
+
+    monkeypatch.setattr(batch_execution.select, "select", observe_select)
+
+    class HeldPipeProcess:
+        def __init__(self, process, read_fd, write_fd):
+            self._process = process
+            self.stdin = process.stdin
+            self.stdout = os.fdopen(read_fd, "rb", buffering=0)
+            # This independent writer keeps select from observing EOF after the
+            # real child is killed. It remains open through the shutdown checks.
+            self.held_writer = os.fdopen(write_fd, "wb", buffering=0)
+
+        @property
+        def returncode(self):
+            return self._process.returncode
+
+        def poll(self):
+            return self._process.poll()
+
+        def kill(self):
+            return self._process.kill()
+
+        def wait(self, timeout=None):
+            return self._process.wait(timeout=timeout)
+
+    child_box = {}
+
+    def spawn_pipe_holder(*_args, **kwargs):
+        read_fd, write_fd = os.pipe()
+        kwargs["stdout"] = write_fd
+        try:
+            process = real_popen(
+                [sys.executable, "-c", script, str(ready_file)], **kwargs
+            )
+        except BaseException:
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
+        child = HeldPipeProcess(process, read_fd, write_fd)
+        child_box["child"] = child
+        return child
+
+    monkeypatch.setattr(batch_execution.subprocess, "Popen", spawn_pipe_holder)
+    monkeypatch.setattr(batch_execution, "CHILD_REAP_ALLOWANCE_SECONDS", 0.2)
+    key, _ = _submission(0)
+    request = _request(request_id=key[1], timeout=10)
+    stop = SimpleNamespace(signum=None)
+    provider = ChildProvider(stop, cancelled=lambda: ledger.closed)
+    provider._startup_allowance = 0
+    pending = _reserve(ledger, key, request, provider)
+    assert pending is not None
+    ledger.launch(pending)
+    pipe_reader = None
+    try:
+        deadline = time.monotonic() + 3
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready_file.exists(), "real child did not start and hold stdout"
+        child = child_box["child"]
+        assert child.poll() is None
+        pipe_reader = os.dup(child.stdout.fileno())
+        assert pending.thread is not None and pending.thread.is_alive()
+        assert read_wait_entered.wait(1), "transport never entered its real pipe wait"
+        assert ledger.occupied["desc"] == 1
+
+        stop.signum = 15  # Inject the handled stop token, not an OS signal.
+        ledger.close()
+        cleanup_done = threading.Event()
+        cleanup_errors = []
+
+        def cancel_and_join():
+            try:
+                ledger.cancel_and_join(pending)
+            except BaseException as exc:  # noqa: BLE001 - surfaced after teardown
+                cleanup_errors.append(exc)
+            finally:
+                cleanup_done.set()
+
+        cleanup = threading.Thread(target=cancel_and_join, daemon=True)
+        cleanup.start()
+        # The duplicate reader lets us verify the pipe is still empty/open after
+        # the direct child is killed; the test still holds its write end.
+        deadline = time.monotonic() + 1
+        while child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert child.poll() is not None, "shutdown did not stop the direct child"
+        assert real_select([pipe_reader], [], [], 0)[0] == []
+        assert not child.held_writer.closed
+        assert ledger.occupied["desc"] == 1
+        assert cleanup_done.wait(0.5), "stop did not wake transport select"
+        assert not pending.thread.is_alive()
+        assert ledger.occupied["desc"] == 1  # poll_ready owns slot release
+    finally:
+        child = child_box.get("child")
+        if child is not None and not child.held_writer.closed:
+            child.held_writer.close()
+        if pipe_reader is not None:
+            os.close(pipe_reader)
+        provider.terminate()
+        if "cleanup" in locals():
+            cleanup.join(timeout=7)
+        if pending.thread is not None:
+            pending.thread.join(timeout=7)
+
+    assert cleanup_done.is_set(), (
+        "cancellation did not join transport after pipe release"
+    )
+    assert not cleanup_errors, cleanup_errors
+    assert pending.thread is not None and not pending.thread.is_alive()
+    assert child.poll() is not None
+    assert ledger.poll_ready("desc") == (pending,)
+    assert ledger.occupied["desc"] == 0
+    ledger.retire(pending)
+
+
 def test_close_wins_reserved_before_launch_without_starting_transport():
     ledger = _ledger({"desc": 1})
     key, request = _submission(0)

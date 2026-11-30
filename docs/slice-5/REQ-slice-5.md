@@ -1,15 +1,15 @@
 # REQ - Image Clarus Slice 5
 
-**Date:** 2026-11-27  
-**Status:** Draft for Product Owner review  
-**Project:** `image-clarus`  
-**Intended repository path:** `docs/slice-5/REQ-slice-5.md`  
-**Parent requirements:** [`../REQ-image-clarus.md`](../REQ-image-clarus.md)  
-**Architecture:** [`../HLD-image-clarus.md`](../HLD-image-clarus.md)  
-**Previous slice:** [`../slice-4/REQ-slice-4.md`](../slice-4/REQ-slice-4.md)  
+**Date:** 2026-11-27
+**Status:** Draft for Product Owner review
+**Project:** `image-clarus`
+**Intended repository path:** `docs/slice-5/REQ-slice-5.md`
+**Parent requirements:** [`../REQ-image-clarus.md`](../REQ-image-clarus.md)
+**Architecture:** [`../HLD-image-clarus.md`](../HLD-image-clarus.md)
+**Previous slice:** [`../slice-4/REQ-slice-4.md`](../slice-4/REQ-slice-4.md)
 **Previous implementation:** [`../slice-4/IMPL-PLAN-slice-4.md`](../slice-4/IMPL-PLAN-slice-4.md)
 
-**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A and Phase B implementation steps B1–B5 are complete; Phase C steps C1–C3 are complete ([C1 evidence](IMPL-C1-COMPLETED.md), [C2 evidence](IMPL-C2-COMPLETED.md), [C3 record](IMPL-C3-COMPLETED.md)); C4–C5 remain open. B5 reviewer acceptance followed Patch 017. Patch 016's Not accepted finding is preserved as historical; Patch 017 is the accepted follow-up. C1–C3 reviewer acceptance is not asserted. This is not full Slice 5 completion.
+**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A and Phase B implementation steps B1–B5 are complete; Phase C steps C1–C4 are complete ([C1 evidence](IMPL-C1-COMPLETED.md), [C2 evidence](IMPL-C2-COMPLETED.md), [C3 record](IMPL-C3-COMPLETED.md), [C4 record](IMPL-C4-COMPLETED.md)); C5 remains open. B5 reviewer acceptance followed Patch 017. Patch 016's Not accepted finding is preserved as historical; Patch 017 is the accepted follow-up. C1–C4 review acceptance is not asserted. This is not full Slice 5 completion.
 
 ## 1. Purpose and authority
 
