@@ -72,7 +72,7 @@ uv run --no-sync --locked --extra dev pytest -q -p no:cacheprovider
 - Loopback provider HTTP faults use the genuine CLI/provider transport path. Child-exit/frame faults and actor/coordinator faults are explicitly injected in disposable subprocesses; they are evidence for the production parent handling of synthetic faults, not natural faults produced by an unmodified provider worker or an uninstrumented coordinator crash.
 - Real SIGINT/SIGTERM and process-group coverage is POSIX/Linux-only. There is no Windows runtime evidence and no Windows guarantee.
 - Local transport cancellation and child cleanup do not establish cancellation of remote computation or billing, or cleanup behavior for arbitrary external process trees.
-- C3–C5, Phase C, and full Slice 5 completion remained outside this C2 closeout. The [C3 record](IMPL-C3-COMPLETED.md) subsequently documents completed usage/current-document alignment; C4 and C5 remain open.
+- At C2 closeout, C3–C5 and Phase C remained open. C3 subsequently completed usage/current-document alignment at `0.4.18`; C4 subsequently completed the full Linux regression and installed-artifact evidence at `0.4.19`; C5 has since completed the reconciliation and recorded final `0.5.4` suites/version evidence. The initial CPython 3.13 failure and focused rerun remain separately attributed alongside the successful full rerun. The validator marker-ordering race remains unresolved; no cause or root fix is inferred. Parent post-edit documentation checks remain. This later progress does not change C2's `0.4.17` results or limitations.
 
 ## Acceptance
 

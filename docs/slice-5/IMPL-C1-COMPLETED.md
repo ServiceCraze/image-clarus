@@ -90,9 +90,7 @@ Disposable-copy mutation probes confirmed that the corrected test fails when a r
 ## Boundaries and remaining evidence
 
 - The provider is a synthetic loopback server, not a live provider. Actor serialization is established through explicitly labeled child-process instrumentation; it is not inferred from HTTP overlap.
-- C1 closed only its own work. At C1 closeout, C3 usage documentation beyond the required current-status/index cross-links, C4 installed-artifact/Python 3.12/package/build gates, and C5 final requirement reconciliation remained open. The [C3 record](IMPL-C3-COMPLETED.md) subsequently records completion of its usage documentation scope; C4 and C5 remain open. C2's real signals, concurrent failure/shutdown/resume and stale-result cross-boundary scenarios were addressed in the [C2 record](IMPL-C2-COMPLETED.md).
-- Linux was tested. No Windows runtime claim, remote cancellation/billing claim, throughput guarantee, or installed-wheel claim is made.
-- At C1 closeout, E04, E09–E11, E12's broader C2 portion and E13 remained pending. Subsequent [C2 evidence](IMPL-C2-COMPLETED.md) addresses E04 and E09–E12; E13 remains pending. No full Slice 5 or Phase C completion is claimed.
+- At C1 closeout, C3 usage documentation beyond the required current-status/index cross-links, C4 installed-artifact/Python 3.12/package/build gates, and C5 final requirement reconciliation remained open. Later progress: C2 completed its real signal/failure/shutdown/resume evidence; C3 completed usage documentation at `0.4.18`; C4 completed regression and installed-artifact checks at `0.4.19`; C5 completed evidence reconciliation and recorded final `0.5.4` verification in [C5](IMPL-C5-COMPLETED.md). The initial CPython 3.13 failure and focused rerun remain historical results alongside the successful full rerun; the marker-ordering race is unresolved, with no inferred cause or fix. Parent post-edit documentation checks remain. These later results do not alter C1's own tested versions, evidence boundary or limitations.
 
 ## Acceptance
 

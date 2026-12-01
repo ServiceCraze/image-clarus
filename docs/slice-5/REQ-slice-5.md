@@ -9,7 +9,7 @@
 **Previous slice:** [`../slice-4/REQ-slice-4.md`](../slice-4/REQ-slice-4.md)
 **Previous implementation:** [`../slice-4/IMPL-PLAN-slice-4.md`](../slice-4/IMPL-PLAN-slice-4.md)
 
-**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A and Phase B implementation steps B1–B5 are complete; Phase C steps C1–C4 are complete ([C1 evidence](IMPL-C1-COMPLETED.md), [C2 evidence](IMPL-C2-COMPLETED.md), [C3 record](IMPL-C3-COMPLETED.md), [C4 record](IMPL-C4-COMPLETED.md)); C5 remains open. B5 reviewer acceptance followed Patch 017. Patch 016's Not accepted finding is preserved as historical; Patch 017 is the accepted follow-up. C1–C4 review acceptance is not asserted. This is not full Slice 5 completion.
+**Implementation plan:** [IMPL-PLAN-slice-5.md](IMPL-PLAN-slice-5.md) — Phase A, Phase B B1–B5, and Phase C C1–C5 step work is complete; see the [C5 reconciliation](IMPL-C5-COMPLETED.md). C4's historical full-suite/installed-artifact evidence remains at `0.4.19`; C5 records the `0.5.4` full suites and final package/version evidence, including the initial CPython 3.13 failure and focused rerun separately. The validator marker-ordering race remains unresolved; no root cause or fix is inferred. Parent post-edit documentation checks remain. Review acceptance is separate. B5 reviewer acceptance followed Patch 017. Patch 016's Not accepted finding is preserved as historical; Patch 017 is the accepted follow-up. C1–C4 review acceptance is not asserted. This is implementation-step work completion, not Product Owner review acceptance or full end-state product completion.
 
 ## 1. Purpose and authority
 
