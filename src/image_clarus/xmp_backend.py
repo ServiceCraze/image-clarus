@@ -114,6 +114,48 @@ def _value(element):
     return ("literal", attrs, text)
 
 
+def _normalize_nested_descriptions(element):
+    """Rewrite unambiguous nested rdf:Description nodes as resource members.
+
+    RDF/XML's Description wrapper in a property or collection item denotes an
+    anonymous resource. Flattening it into parseType=Resource child properties
+    gives the same representation as the supported shorthand forms. RDF
+    identity attributes and non-property XML attributes are deliberately
+    rejected rather than discarded.
+    """
+    for child in list(element):
+        _normalize_nested_descriptions(child)
+        if child.tag != R + "Description" or element.tag == R + "RDF":
+            continue
+        if (
+            child.attrib.keys() & {R + "about", R + "resource", R + "ID", R + "nodeID"}
+            or (child.text or "").strip()
+            or (child.tail or "").strip()
+            or any(
+                not name.startswith("{") or name.startswith((R, "{" + XML + "}"))
+                for name in child.attrib
+            )
+        ):
+            raise XmpBackendError("unsupported XMP structure")
+        if (
+            len(element) != 1
+            or (element.text or "").strip()
+            or element.get(R + "parseType") is not None
+        ):
+            raise XmpBackendError("unsupported XMP structure")
+        if set(element.attrib) - {LANG}:
+            raise XmpBackendError("unsupported XMP structure")
+        # Description property attributes are RDF property values. Represent
+        # them as ordinary member elements so no XML attributes are lost.
+        members = [ET.Element(name) for name in child.attrib]
+        for member, name in zip(members, child.attrib):
+            member.text = child.attrib[name]
+        members.extend(list(child))
+        element.attrib[R + "parseType"] = "Resource"
+        element[:] = members
+        element.text = child.text
+
+
 def _parse(data):
     if (
         not isinstance(data, bytes)
@@ -126,6 +168,7 @@ def _parse(data):
         root = ET.fromstring(data)
     except (ET.ParseError, ValueError):
         raise XmpBackendError("malformed XMP") from None
+    _normalize_nested_descriptions(root)
     if root.tag == R + "RDF":
         rdf = root
     elif root.tag == "{adobe:ns:meta/}xmpmeta":

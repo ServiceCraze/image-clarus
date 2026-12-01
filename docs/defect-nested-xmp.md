@@ -9,3 +9,9 @@ The reader now compares supported nested resource members and RDF collections re
 Synthetic tests cover nested resources, multiple collection members, language-qualifier and structural tampering, owned-field validation, and no-op behavior. Separate CLI tests use synthetic images and sidecars with real ExifTool to verify face-region values, a caption update, a byte-identical `no_change` rerun, and a mixed batch with malformed XMP. These are local tests, not validation in a photo-management application or against a real collection. Other RDF forms outside the parser's supported comparison subset may still be rejected rather than rewritten unsafely.
 
 At `0.5.1` on Linux with ExifTool `13.64`, the focused XMP unit and CLI selection passed **222 tests**, and the full suite passed **2,298 tests** with no skips. The initial focused run had six failures because the new CLI test mutated shared fixture data; isolating the fixture corrected those failures before the passing runs. Ruff lint and formatting and the lockfile check passed.
+
+## Additional anonymous RDF descriptions (`0.5.2`)
+
+The earlier correction still rejected anonymous `rdf:Description` nodes used as property values or collection items. The reader now normalizes the supported anonymous description form to the same comparison representation as an equivalent resource form, including nested member properties. Identified nodes and ambiguous or unsupported forms remain fail-closed rather than having their identity or content discarded. Synthetic parser and real-ExifTool CLI tests exercise nested descriptions, preservation, malformed inputs and a `no_change` rerun; no private collections were used.
+
+At `0.5.2` on Linux with ExifTool `13.64`, the focused XMP selection passed **205 tests**, and the full suite passed **2,317 tests** with no skips. This does not establish behavior in a photo-management application or on private collections.
