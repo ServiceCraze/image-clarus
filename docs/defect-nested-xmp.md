@@ -15,3 +15,11 @@ At `0.5.1` on Linux with ExifTool `13.64`, the focused XMP unit and CLI selectio
 The earlier correction still rejected anonymous `rdf:Description` nodes used as property values or collection items. The reader now normalizes the supported anonymous description form to the same comparison representation as an equivalent resource form, including nested member properties. Identified nodes and ambiguous or unsupported forms remain fail-closed rather than having their identity or content discarded. Synthetic parser and real-ExifTool CLI tests exercise nested descriptions, preservation, malformed inputs and a `no_change` rerun; no private collections were used.
 
 At `0.5.2` on Linux with ExifTool `13.64`, the focused XMP selection passed **205 tests**, and the full suite passed **2,317 tests** with no skips. This does not establish behavior in a photo-management application or on private collections.
+
+## Extended XMP references (`0.5.3`)
+
+`xmpNote:HasExtendedXMP` identifies associated Extended XMP data. Adobe's [XMP specification](https://github.com/adobe/XMP-Toolkit-SDK/blob/main/docs/XMPSpecificationPart3.pdf) describes its use in JPEG extended-XMP packets; a standalone sidecar alone does not establish whether an associated payload exists or matches the reference. Consequently, treating removal as harmless would be unsafe.
+
+In synthetic sidecar tests, ExifTool `13.64` removes the property during an update and does not permit a direct write of the protected tag. When ExifTool removes an unambiguous, valid reference, Image Clarus restores its exact original value before the usual preservation comparison. It does not overwrite a reference present in the candidate or exempt the property from comparison. Malformed, duplicated, or ambiguous references and unrelated metadata changes remain failures. Restoration handles ExifTool's multiple descriptions only when they explicitly identify the same default subject; other ambiguous layouts fail closed.
+
+Preserving the reference does **not** verify the existence, contents, or digest of an external extended-XMP packet. The tests use independently constructed synthetic data and real ExifTool; validation against private collections and photo-management applications is outside their scope.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import re
 import selectors
@@ -11,6 +12,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from xml.parsers import expat
 
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 XML = "http://www.w3.org/XML/1998/namespace"
@@ -270,6 +272,209 @@ def _typed(props):
     return result
 
 
+EXTENDED_XMP = "http://ns.adobe.com/xmp/note/"
+EXTENDED_XMP_PROPERTY = "{" + EXTENDED_XMP + "}HasExtendedXMP"
+
+
+def _description_elements(root):
+    """Return only RDF Description children in the packet's top-level RDF node."""
+    if root.tag == R + "RDF":
+        rdf = root
+    elif root.tag == "{adobe:ns:meta/}xmpmeta":
+        rdf_nodes = [child for child in root if child.tag == R + "RDF"]
+        if len(rdf_nodes) != 1:
+            raise XmpBackendError("ambiguous HasExtendedXMP reference")
+        rdf = rdf_nodes[0]
+    else:
+        raise XmpBackendError("malformed XMP")
+    return [child for child in rdf if child.tag == R + "Description"]
+
+
+def _extended_xmp_value(data):
+    """Return a single valid literal reference on a direct top-level Description."""
+    if data is None:
+        return None
+    if not isinstance(data, bytes) or b"\x00" in data:
+        raise XmpBackendError("malformed XMP")
+    try:
+        root = ET.fromstring(data, parser=ET.XMLParser(target=_RecoveryTreeBuilder()))
+    except (ET.ParseError, ValueError):
+        raise XmpBackendError("malformed XMP") from None
+    descs = _description_elements(root)
+    found = []
+    for desc in descs:
+        if EXTENDED_XMP_PROPERTY in desc.attrib:
+            found.append(desc.attrib[EXTENDED_XMP_PROPERTY])
+        for child in desc:
+            if child.tag == EXTENDED_XMP_PROPERTY:
+                if child.attrib or list(child):
+                    raise XmpBackendError("ambiguous HasExtendedXMP reference")
+                found.append(child.text or "")
+    if len(found) > 1 or (
+        found
+        and len(descs) != 1
+        and any(
+            desc.get(R + "about") != ""
+            or desc.attrib.keys() & {R + "ID", R + "nodeID", R + "resource"}
+            for desc in descs
+        )
+    ):
+        raise XmpBackendError("ambiguous HasExtendedXMP reference")
+    if found and re.fullmatch(r"[0-9A-Fa-f]{32}", found[0]) is None:
+        raise XmpBackendError("malformed HasExtendedXMP reference")
+    return found[0] if found else None
+
+
+def _tag_end(data, start):
+    """Find an XML tag's closing > while respecting quoted attribute values."""
+    quote = None
+    for index in range(start, len(data)):
+        byte = data[index]
+        if quote is not None:
+            if byte == quote:
+                quote = None
+        elif byte in (ord("'"), ord('"')):
+            quote = byte
+        elif byte == ord(">"):
+            return index
+    raise XmpBackendError("malformed XMP")
+
+
+def _restore_extended_xmp_reference(snapshot, candidate):
+    """Restore only a missing validated reference using parser byte positions."""
+    original = _extended_xmp_value(snapshot)
+    current = _extended_xmp_value(candidate)
+    if original is None or current is not None:
+        return candidate
+    try:
+        source_root = ET.fromstring(
+            snapshot, parser=ET.XMLParser(target=_RecoveryTreeBuilder())
+        )
+        candidate_root = ET.fromstring(
+            candidate, parser=ET.XMLParser(target=_RecoveryTreeBuilder())
+        )
+    except (ET.ParseError, ValueError):
+        raise XmpBackendError("malformed XMP") from None
+    source_descs = _description_elements(source_root)
+    candidate_descs = _description_elements(candidate_root)
+    if len(source_descs) != 1 or not candidate_descs:
+        raise XmpBackendError("ambiguous HasExtendedXMP reference")
+    # ExifTool may split properties across several descriptions. Restoration is
+    # safe only when every direct description explicitly denotes the same
+    # default RDF subject; an omitted/unqualified about or any other identity
+    # would make choosing a description an assumption. Keep the legacy
+    # single-description behavior, but fail closed on ambiguous multi-subject
+    # packets.
+    if len(candidate_descs) > 1 and any(
+        desc.get(R + "about") != ""
+        or desc.attrib.keys() & {R + "ID", R + "nodeID", R + "resource"}
+        for desc in candidate_descs
+    ):
+        raise XmpBackendError("ambiguous HasExtendedXMP reference")
+    source_desc = source_descs[0]
+    if EXTENDED_XMP_PROPERTY not in source_desc.attrib and not any(
+        child.tag == EXTENDED_XMP_PROPERTY for child in source_desc
+    ):
+        return candidate
+
+    target_uri = EXTENDED_XMP
+    target_description = RDF + "}Description"
+    locations = []
+    declarations = set()
+    stack = []
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.ordered_attributes = False
+    parser.specified_attributes = True
+
+    def start(name, attrs):
+        parent = stack[-1] if stack else None
+        is_target = name == target_description and parent == RDF + "}RDF"
+        if is_target:
+            locations.append((parser.CurrentByteIndex, name))
+        stack.append(name)
+
+    def end(name):
+        if stack and stack[-1] != name:
+            raise XmpBackendError("malformed XMP")
+        stack.pop()
+
+    def namespace(prefix, uri):
+        declarations.add(prefix or "")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.StartNamespaceDeclHandler = namespace
+    parser.StartDoctypeDeclHandler = lambda *args: (_ for _ in ()).throw(
+        XmpBackendError("malformed XMP")
+    )
+    try:
+        parser.Parse(candidate, True)
+    except XmpBackendError:
+        raise
+    except (expat.ExpatError, ValueError):
+        raise XmpBackendError("malformed XMP") from None
+    if not locations:
+        raise XmpBackendError("ambiguous HasExtendedXMP reference")
+    start_index, _ = locations[0]
+    close_index = None
+    depth = 0
+
+    def locate(name, attrs):
+        nonlocal depth
+        parent = locator_stack[-1] if locator_stack else None
+        if (
+            name == target_description
+            and parent == RDF + "}RDF"
+            and close_index is None
+        ):
+            depth = 1
+
+    def unlocate(name):
+        nonlocal depth, close_index
+        if (
+            name == target_description
+            and locator_stack[-2:-1] == [RDF + "}RDF"]
+            and depth == 1
+        ):
+            depth = 0
+            close_index = locator.CurrentByteIndex
+        locator_stack.pop()
+
+    locator_stack = []
+    locator = expat.ParserCreate(namespace_separator="}")
+    locator.StartElementHandler = lambda name, attrs: (
+        locate(name, attrs),
+        locator_stack.append(name),
+    )
+    locator.EndElementHandler = unlocate
+    try:
+        locator.Parse(candidate, True)
+    except (expat.ExpatError, ValueError):
+        raise XmpBackendError("malformed XMP") from None
+    if close_index is None:
+        raise XmpBackendError("ambiguous HasExtendedXMP reference")
+    tag_end = _tag_end(candidate, start_index) + 1
+    if tag_end > len(candidate) or close_index < tag_end:
+        raise XmpBackendError("ambiguous HasExtendedXMP reference")
+    # Pick a prefix unused anywhere in the packet, then bind it on this exact
+    # Description. This cannot shadow a declaration in any lexical scope.
+    base = "imageClarusExtendedXmp"
+    prefix = base
+    suffix = 0
+    while prefix in declarations:
+        suffix += 1
+        prefix = f"{base}{suffix}"
+    escaped = html.escape(original, quote=True).replace("&#x27;", "&apos;")
+    attribute = (
+        f' xmlns:{prefix}="{target_uri}" {prefix}:HasExtendedXMP="{escaped}"'
+    ).encode("ascii")
+    insert_at = (
+        tag_end - 2 if candidate[tag_end - 2 : tag_end - 1] == b"/" else tag_end - 1
+    )
+    # A quoted > is handled by _tag_end; self-closing syntax remains valid.
+    return candidate[:insert_at] + attribute + candidate[insert_at:]
+
+
 def _restore_microsoft_photo_namespace(snapshot, candidate):
     """Undo ExifTool's namespace correction only when unambiguous.
 
@@ -303,6 +508,7 @@ class ExifToolBackend:
         self.output_limit = output_limit
 
     def read(self, snapshot):
+        _extended_xmp_value(snapshot)
         props = _parse(EMPTY if snapshot is None else snapshot)
         return {"properties": props, **_typed(props)}
 
@@ -363,6 +569,7 @@ class ExifToolBackend:
             proc.stderr.close()
 
     def transform(self, snapshot, updates, *, on_start=None):
+        _extended_xmp_value(snapshot)
         before = self.read(snapshot)
         if not isinstance(updates, dict) or set(updates) - set(FIELDS):
             raise XmpBackendError("invalid XMP updates")
@@ -402,6 +609,7 @@ class ExifToolBackend:
                 stream.write(EMPTY if snapshot is None else snapshot)
             self._run([*args, "-overwrite_original", "--", str(path)])
             candidate = _restore_microsoft_photo_namespace(snapshot, path.read_bytes())
+            candidate = _restore_extended_xmp_reference(snapshot, candidate)
             after = self.read(candidate)
             for key, expected in updates.items():
                 if after[key] != expected:
