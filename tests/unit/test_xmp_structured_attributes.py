@@ -122,3 +122,184 @@ def test_real_tool_caption_update_preserves_structured_and_parallel_tags(tmp_pat
     assert ("fr", "Ancien") in after["properties"][
         "{http://purl.org/dc/elements/1.1/}description"
     ][1]
+
+
+def test_nested_resource_values_and_collections_are_read_generically(tmp_path):
+    packet = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+      xmlns:f="urn:fiction:root" xmlns:g="urn:fiction:nested"
+      xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <rdf:Description rdf:about="">
+        <f:record rdf:parseType="Resource">
+          <f:name>Fictional record</f:name>
+          <f:details rdf:parseType="Resource">
+            <g:code>R-7</g:code>
+            <g:values><rdf:Seq><rdf:li>first</rdf:li><rdf:li>second</rdf:li></rdf:Seq></g:values>
+            <g:labels><rdf:Alt><rdf:li xml:lang="x-default">Default</rdf:li>
+              <rdf:li xml:lang="fr">Fictionnel</rdf:li></rdf:Alt></g:labels>
+          </f:details>
+          <f:groups><rdf:Bag>
+            <rdf:li rdf:parseType="Resource"><g:key>alpha</g:key><g:value>one</g:value></rdf:li>
+            <rdf:li rdf:parseType="Resource"><g:key>beta</g:key><g:value>two</g:value></rdf:li>
+          </rdf:Bag></f:groups>
+        </f:record>
+        <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Old</rdf:li>
+          <rdf:li xml:lang="fr">Ancien</rdf:li></rdf:Alt></dc:description>
+      </rdf:Description></rdf:RDF>"""
+    backend = ExifToolBackend(tmp_path)
+    parsed = backend.read(packet)["properties"]
+    assert parsed["{urn:fiction:root}record"] == (
+        "structured-attributes",
+        (
+            (
+                "{urn:fiction:root}details",
+                (
+                    "structured-attributes",
+                    (
+                        ("{urn:fiction:nested}code", "R-7"),
+                        (
+                            "{urn:fiction:nested}labels",
+                            (
+                                "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}Alt",
+                                (("fr", "Fictionnel"), ("x-default", "Default")),
+                            ),
+                        ),
+                        (
+                            "{urn:fiction:nested}values",
+                            (
+                                "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}Seq",
+                                ((None, "first"), (None, "second")),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            (
+                "{urn:fiction:root}groups",
+                (
+                    "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}Bag",
+                    (
+                        (
+                            None,
+                            (
+                                "structured-attributes",
+                                (
+                                    ("{urn:fiction:nested}key", "alpha"),
+                                    ("{urn:fiction:nested}value", "one"),
+                                ),
+                            ),
+                        ),
+                        (
+                            None,
+                            (
+                                "structured-attributes",
+                                (
+                                    ("{urn:fiction:nested}key", "beta"),
+                                    ("{urn:fiction:nested}value", "two"),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            ("{urn:fiction:root}name", "Fictional record"),
+        ),
+    )
+
+
+def test_nested_resource_roundtrip_preserves_every_member_and_is_idempotent(tmp_path):
+    packet = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+      xmlns:f="urn:fiction:root" xmlns:g="urn:fiction:nested"
+      xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <rdf:Description rdf:about=""><f:record rdf:parseType="Resource">
+        <f:details rdf:parseType="Resource"><g:code>R-7</g:code>
+          <g:values><rdf:Seq><rdf:li>first</rdf:li><rdf:li>second</rdf:li></rdf:Seq></g:values>
+        </f:details>
+        <f:groups><rdf:Bag><rdf:li rdf:parseType="Resource">
+          <g:key>alpha</g:key><g:value>one</g:value></rdf:li></rdf:Bag></f:groups>
+      </f:record><dc:description><rdf:Alt>
+        <rdf:li xml:lang="x-default">Old</rdf:li><rdf:li xml:lang="fr">Ancien</rdf:li>
+      </rdf:Alt></dc:description></rdf:Description></rdf:RDF>"""
+    executable = tmp_path / "fake-tool"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport pathlib,sys\n"
+        "p=pathlib.Path(sys.argv[-1])\n"
+        "p.write_bytes(p.read_bytes().replace(b'Old', b'New'))\n"
+    )
+    executable.chmod(0o700)
+    backend = ExifToolBackend(tmp_path, executable=str(executable))
+    before = backend.read(packet)
+    result = backend.transform(packet, {"caption": "New"})
+    after = backend.read(result)
+    name = "{urn:fiction:root}record"
+    assert after["properties"][name] == before["properties"][name]
+    assert ("fr", "Ancien") in after["properties"][
+        "{http://purl.org/dc/elements/1.1/}description"
+    ][1]
+    assert (
+        ExifToolBackend(tmp_path, executable="fictional-no-tool").transform(result, {})
+        == result
+    )
+
+
+def test_malformed_nested_resource_fails_closed(tmp_path):
+    packet = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+      xmlns:f="urn:fiction"><rdf:Description rdf:about="">
+      <f:record rdf:parseType="Resource"><f:child>one</f:child>
+      <f:child>ambiguous duplicate</f:child></f:record>
+      </rdf:Description></rdf:RDF>"""
+    with pytest.raises(XmpBackendError, match="unsupported"):
+        ExifToolBackend(tmp_path).read(packet)
+
+
+@pytest.mark.parametrize("replacement", [b'<f:label xml:lang="en">', b"<f:label>"])
+def test_tool_cannot_change_or_remove_nested_literal_language(tmp_path, replacement):
+    packet = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+      xmlns:f="urn:fiction" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <rdf:Description rdf:about="">
+        <f:record rdf:parseType="Resource">
+          <f:label xml:lang="fr">Fictionnel</f:label>
+        </f:record>
+        <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Old</rdf:li>
+          <rdf:li xml:lang="fr">Ancien</rdf:li></rdf:Alt></dc:description>
+      </rdf:Description></rdf:RDF>"""
+    executable = tmp_path / "fake-tool"
+    original = b'<f:label xml:lang="fr">'
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport pathlib,sys\n"
+        "p=pathlib.Path(sys.argv[-1])\n"
+        "data=p.read_bytes().replace(b'Old', b'New')"
+        f".replace({original!r}, {replacement!r})\n"
+        "p.write_bytes(data)\n"
+    )
+    executable.chmod(0o700)
+    with pytest.raises(XmpBackendError, match="preservation"):
+        ExifToolBackend(tmp_path, executable=str(executable)).transform(
+            packet, {"caption": "New"}
+        )
+
+
+@pytest.mark.parametrize(
+    "field_xml",
+    [
+        (
+            b'<digiKam:TagsList><rdf:Seq><rdf:li rdf:parseType="Resource">'
+            b"<f:member>fictional</f:member></rdf:li></rdf:Seq></digiKam:TagsList>"
+        ),
+        (
+            b'<dc:title><rdf:Alt><rdf:li xml:lang="x-default" '
+            b'rdf:parseType="Resource"><f:member>fictional</f:member>'
+            b"</rdf:li></rdf:Alt></dc:title>"
+        ),
+    ],
+)
+def test_owned_fields_reject_structured_collection_members(tmp_path, field_xml):
+    packet = (
+        b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+      xmlns:f="urn:fiction" xmlns:dc="http://purl.org/dc/elements/1.1/"
+      xmlns:digiKam="http://www.digikam.org/ns/1.0/">
+      <rdf:Description rdf:about="">"""
+        + field_xml
+        + b"""</rdf:Description></rdf:RDF>"""
+    )
+    with pytest.raises(XmpBackendError, match="unsupported XMP field"):
+        ExifToolBackend(tmp_path).read(packet)

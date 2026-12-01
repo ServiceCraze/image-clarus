@@ -44,18 +44,30 @@ def _value(element):
     if any((child.tail or "").strip() for child in children):
         raise XmpBackendError("unsupported XMP structure")
     if children:
-        if element.attrib == {R + "parseType": "Resource"}:
+        if element.get(R + "parseType") == "Resource":
+            if set(element.attrib) - {R + "parseType", LANG}:
+                raise XmpBackendError("unsupported XMP structure")
             members = {}
             for child in children:
                 if (
                     not child.tag.startswith("{")
                     or child.tag.startswith((R, "{" + XML + "}"))
                     or child.tag in members
-                    or child.attrib
-                    or list(child)
                 ):
                     raise XmpBackendError("unsupported XMP structure")
-                members[child.tag] = child.text or ""
+                value = _value(child)
+                if value[0] == "literal" and not value[1]:
+                    value = value[-1]
+                members[child.tag] = value
+            resource_attrs = tuple(
+                (name, value) for name, value in attrs if name != R + "parseType"
+            )
+            if resource_attrs:
+                return (
+                    "structured-resource",
+                    resource_attrs,
+                    tuple(sorted(members.items())),
+                )
             return ("structured-attributes", tuple(sorted(members.items())))
         if attrs:
             raise XmpBackendError("unsupported XMP structure")
@@ -70,22 +82,28 @@ def _value(element):
             raise XmpBackendError("unsupported XMP structure")
         values = []
         for item in container:
-            if (
-                item.tag != R + "li"
-                or list(item)
-                or set(item.attrib) - {LANG}
-                or (item.tail or "").strip()
-            ):
+            if item.tag != R + "li" or (item.tail or "").strip():
                 raise XmpBackendError("unsupported XMP structure")
-            values.append((item.get(LANG), item.text or ""))
+            lang = item.get(LANG)
+            value = _value(item)
+            if value[0] == "literal" and all(name == LANG for name, _ in value[1]):
+                value = value[-1]
+            values.append((lang, value))
         if container.tag == R + "Alt":
             langs = [v[0] for v in values]
             if None in langs or len(set(langs)) != len(langs):
                 raise XmpBackendError("unsupported XMP structure")
-            values.sort()
+            values.sort(key=lambda value: value[0])
         elif container.tag == R + "Bag":
             values.sort(key=repr)
         return (container.tag, tuple(values))
+    if element.get(R + "parseType") == "Resource":
+        if set(element.attrib) - {R + "parseType", LANG} or text.strip():
+            raise XmpBackendError("unsupported XMP structure")
+        resource_attrs = tuple(
+            (name, value) for name, value in attrs if name != R + "parseType"
+        )
+        return ("structured-resource", resource_attrs, ())
     if set(element.attrib) - {LANG}:
         if text.strip() or any(
             not name.startswith("{") or name.startswith((R, "{" + XML + "}"))
@@ -175,11 +193,35 @@ def _typed(props):
         if value is None:
             result[key] = [] if key == "tags" else None
         elif key == "tags":
-            if value[0] != R + "Seq" or any(lang is not None for lang, _ in value[1]):
+            if (
+                not isinstance(value, tuple)
+                or len(value) != 2
+                or value[0] != R + "Seq"
+                or not isinstance(value[1], tuple)
+                or any(
+                    not isinstance(item, tuple)
+                    or len(item) != 2
+                    or item[0] is not None
+                    or not isinstance(item[1], str)
+                    for item in value[1]
+                )
+            ):
                 raise XmpBackendError("unsupported XMP field")
-            result[key] = [v for _, v in value[1]]
+            result[key] = [item[1] for item in value[1]]
         else:
-            if value[0] != R + "Alt":
+            if (
+                not isinstance(value, tuple)
+                or len(value) != 2
+                or value[0] != R + "Alt"
+                or not isinstance(value[1], tuple)
+                or any(
+                    not isinstance(item, tuple)
+                    or len(item) != 2
+                    or not isinstance(item[0], str)
+                    or not isinstance(item[1], str)
+                    for item in value[1]
+                )
+            ):
                 raise XmpBackendError("unsupported XMP field")
             result[key] = dict(value[1]).get("x-default")
     return result
